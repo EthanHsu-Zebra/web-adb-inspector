@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.33.0';
+const APP_VERSION = '1.33.1';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -2462,52 +2462,8 @@ async function handleInputEvent(data, peerId) {
   const controller = entry.scrcpy?.controller;
   const vw = entry.scrcpyVideoWidth;
   const vh = entry.scrcpyVideoHeight;
-  if (controller && vw > 0 && vh > 0) {
+  if (controller) {
     try {
-      const clampX = (x) => Math.max(0, Math.min(vw - 1, toSafeInt(x)));
-      const clampY = (y) => Math.max(0, Math.min(vh - 1, toSafeInt(y)));
-      if (data.type === 'tap') {
-        const x = clampX(data.x), y = clampY(data.y);
-        await controller.injectTouch({
-          action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
-          pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
-          pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
-        });
-        await controller.injectTouch({
-          action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
-          pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
-          pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
-        });
-        return;
-      }
-      if (data.type === 'swipe') {
-        const x1 = clampX(data.x1), y1 = clampY(data.y1);
-        const x2 = clampX(data.x2), y2 = clampY(data.y2);
-        const dur = Math.min(Math.max(toSafeInt(data.durationMs), 40), 2000);
-        const steps = Math.max(4, Math.min(16, Math.round(dur / 20)));
-        const stepDelay = Math.max(8, Math.round(dur / steps));
-        await controller.injectTouch({
-          action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
-          pointerX: x1, pointerY: y1, videoWidth: vw, videoHeight: vh,
-          pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
-        });
-        for (let i = 1; i <= steps; i++) {
-          await new Promise((r) => setTimeout(r, stepDelay));
-          const t = i / steps;
-          await controller.injectTouch({
-            action: AndroidMotionEventAction.Move, pointerId: ScrcpyPointerId.Finger,
-            pointerX: Math.round(x1 + (x2 - x1) * t), pointerY: Math.round(y1 + (y2 - y1) * t),
-            videoWidth: vw, videoHeight: vh,
-            pressure: 1, actionButton: AndroidMotionEventButton.None, buttons: AndroidMotionEventButton.Primary,
-          });
-        }
-        await controller.injectTouch({
-          action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
-          pointerX: x2, pointerY: y2, videoWidth: vw, videoHeight: vh,
-          pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
-        });
-        return;
-      }
       if (data.type === 'key') {
         const keyCode = toSafeInt(data.code);
         await controller.injectKeyCode({ action: AndroidKeyEventAction.Down, keyCode, repeat: 0, metaState: AndroidKeyEventMeta.None });
@@ -2515,8 +2471,59 @@ async function handleInputEvent(data, peerId) {
         return;
       }
       if (data.type === 'text') {
-        await controller.injectText(String(data.text || ''));
+        const text = String(data.text || '');
+        if (!text) return;
+        // setClipboard with paste:true + sequence:0n (no ack wait) works for ASCII,
+        // spaces, symbols, and Unicode across Android/Zebra IMEs where injectText fails.
+        await controller.setClipboard({ sequence: 0n, paste: true, content: text });
+        debugLogPush(`remote (host): text input (${text.length} chars) via scrcpy clipboard paste`, 'evt');
         return;
+      }
+      if (vw > 0 && vh > 0) {
+        const clampX = (x) => Math.max(0, Math.min(vw - 1, toSafeInt(x)));
+        const clampY = (y) => Math.max(0, Math.min(vh - 1, toSafeInt(y)));
+        if (data.type === 'tap') {
+          const x = clampX(data.x), y = clampY(data.y);
+          await controller.injectTouch({
+            action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
+            pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
+            pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
+          });
+          await controller.injectTouch({
+            action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
+            pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
+            pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
+          });
+          return;
+        }
+        if (data.type === 'swipe') {
+          const x1 = clampX(data.x1), y1 = clampY(data.y1);
+          const x2 = clampX(data.x2), y2 = clampY(data.y2);
+          const dur = Math.min(Math.max(toSafeInt(data.durationMs), 40), 2000);
+          const steps = Math.max(4, Math.min(16, Math.round(dur / 20)));
+          const stepDelay = Math.max(8, Math.round(dur / steps));
+          await controller.injectTouch({
+            action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
+            pointerX: x1, pointerY: y1, videoWidth: vw, videoHeight: vh,
+            pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
+          });
+          for (let i = 1; i <= steps; i++) {
+            await new Promise((r) => setTimeout(r, stepDelay));
+            const t = i / steps;
+            await controller.injectTouch({
+              action: AndroidMotionEventAction.Move, pointerId: ScrcpyPointerId.Finger,
+              pointerX: Math.round(x1 + (x2 - x1) * t), pointerY: Math.round(y1 + (y2 - y1) * t),
+              videoWidth: vw, videoHeight: vh,
+              pressure: 1, actionButton: AndroidMotionEventButton.None, buttons: AndroidMotionEventButton.Primary,
+            });
+          }
+          await controller.injectTouch({
+            action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
+            pointerX: x2, pointerY: y2, videoWidth: vw, videoHeight: vh,
+            pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
+          });
+          return;
+        }
       }
     } catch (err) {
       debugLogPush(`remote (host): scrcpy input failed, falling back to adb input: ${err && err.message || err}`, 'warn');
@@ -2528,7 +2535,12 @@ async function handleInputEvent(data, peerId) {
     case 'tap': cmd = `input tap ${toSafeInt(data.x)} ${toSafeInt(data.y)}`; break;
     case 'swipe': cmd = `input swipe ${toSafeInt(data.x1)} ${toSafeInt(data.y1)} ${toSafeInt(data.x2)} ${toSafeInt(data.y2)} ${toSafeInt(data.durationMs)}`; break;
     case 'key': cmd = `input keyevent ${toSafeInt(data.code)}`; break;
-    case 'text': cmd = `input text ${shQuote(String(data.text || ''))}`; break;
+    case 'text': {
+      const encoded = String(data.text || '').replace(/ /g, '%s');
+      cmd = `input text ${shQuote(encoded)}`;
+      debugLogPush(`remote (host): text input (${encoded.length} chars) via adb shell input`, 'evt');
+      break;
+    }
     default: return;
   }
   adbShell(info.adb, cmd).catch((err) => debugLogPush(`remote (host): input command failed: ${err && err.message || err}`, 'warn'));
