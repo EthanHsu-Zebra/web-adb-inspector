@@ -914,9 +914,10 @@
       <div id="tab-control" class="tab-content">
         <div class="panel">
           <div class="panel-header">
-            <h3>Remote Control <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(scrcpy H.264 stream + touch, auto-fallback to screencap)</span></h3>
+            <h3>Remote Control <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(scrcpy H.264 video + Opus audio + touch, device muted while streaming)</span></h3>
             <div class="panel-actions">
               <span id="control-status" class="badge">Not in control</span>
+              <button id="btn-toggle-audio" class="btn btn-sm hidden" onclick="toggleControlAudio()" title="Mute or unmute mirrored device audio">&#128266; Sound On</button>
               <button id="btn-request-control" class="btn btn-sm" onclick="requestControl()">Request Control</button>
               <button id="btn-release-control" class="btn btn-sm hidden" onclick="releaseControl()">Release Control</button>
             </div>
@@ -979,6 +980,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026120903"></script>
+<script type="module" src="bundle.js?v=2026120904"></script>
 </body>
 </html>

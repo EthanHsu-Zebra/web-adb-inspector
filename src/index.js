@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.33.1';
+const APP_VERSION = '1.34.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1718,7 +1718,7 @@ function makeRemoteActions(roomId, password, label) {
 
   const actions = {};
   for (const name of ['hello', 'devicePush', 'cmdRequest', 'cmdResponse', 'pathComplete', 'pathCompleteResult', 'tabDataPush', 'bye',
-    'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'inputEvent', 'orientationStatus',
+    'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
     'viewerHeartbeat']) actions[name] = wrap(name);
@@ -2260,7 +2260,10 @@ async function startScrcpySession(peerId, serial, grantId) {
     if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) return;
 
     const options = new AdbScrcpyOptionsLatest({
-      audio: false,
+      audio: true,
+      audioSource: 'output',
+      audioCodec: 'opus',
+      audioDup: false, // mutes the Android device's own speaker while forwarding audio to viewer
       video: true,
       control: true,
       videoCodec: 'h264',
@@ -2285,6 +2288,39 @@ async function startScrcpySession(peerId, serial, grantId) {
     client.output.pipeTo(new WritableStream({
       write(line) { debugLogPush(`[scrcpy:${serial}] ${line}`, 'evt'); },
     })).catch(() => {});
+
+    // Start independent audio forwarding loop (Android 11+); gracefully ignored if unsupported
+    if (client.audioStream) {
+      (async () => {
+        try {
+          const audioMeta = await client.audioStream;
+          if (!audioMeta || audioMeta.type !== 'success') {
+            debugLogPush(`remote (host): scrcpy audio unavailable for ${serial} (${audioMeta?.type || 'none'})`, 'warn');
+            return;
+          }
+          debugLogPush(`remote (host): scrcpy Opus audio started for ${serial} (device speaker muted)`, 'ok');
+          const aReader = audioMeta.stream.getReader();
+          let audioSeq = 0;
+          while (true) {
+            const { done, value: packet } = await aReader.read();
+            if (done) break;
+            const cur = remoteSession?.controlBySerial?.get(serial);
+            if (!cur || cur.grantId !== grantId) break;
+            remoteSession.actions.scrcpyAudio.send({
+              serial,
+              grantId,
+              seq: audioSeq++,
+              type: packet.type,
+              pts: packet.pts != null ? packet.pts.toString() : undefined,
+              data: uint8ToBase64(packet.data),
+            }, { target: peerId });
+          }
+          try { aReader.releaseLock(); } catch (_) {}
+        } catch (err) {
+          debugLogPush(`remote (host): scrcpy audio ended for ${serial}: ${err && err.message || err}`, 'warn');
+        }
+      })();
+    }
 
     const videoStream = await client.videoStream;
     entry.scrcpyVideoWidth = videoStream.width || 0;
@@ -3450,6 +3486,10 @@ function joinAsViewer(roomId, password) {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
     handleScrcpyVideo(data);
   };
+  actions.scrcpyAudio.onMessage = (data, ctx) => {
+    if (ctx.peerId !== remoteSession.hostPeerId) return;
+    handleScrcpyAudio(data);
+  };
   actions.controlRevoked.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
     handleControlRevoked(data);
@@ -3629,8 +3669,34 @@ function disposeViewerDecoder(entry) {
   if (!entry) return;
   try { entry.decoderWriter?.releaseLock?.(); } catch (_) {}
   try { entry.decoder?.dispose?.(); } catch (_) {}
+  try { entry.audioDecoder?.close?.(); } catch (_) {}
+  try { entry.audioCtx?.close?.(); } catch (_) {}
   entry.decoder = null;
   entry.decoderWriter = null;
+  entry.audioDecoder = null;
+  entry.audioCtx = null;
+  entry.nextAudioTime = 0;
+}
+
+function updateAudioButtonUI(entry) {
+  const btn = document.getElementById('btn-toggle-audio');
+  if (!btn) return;
+  if (!entry || !entry.active || !entry.useScrcpy) {
+    btn.classList.add('hidden');
+    return;
+  }
+  btn.classList.remove('hidden');
+  btn.innerHTML = entry.audioMuted ? '&#128263; Muted' : '&#128266; Sound On';
+}
+
+function toggleControlAudio() {
+  const entry = getActiveControlEntry();
+  if (!entry) return;
+  entry.audioMuted = !entry.audioMuted;
+  if (!entry.audioMuted && entry.audioCtx && entry.audioCtx.state === 'suspended') {
+    entry.audioCtx.resume().catch(() => {});
+  }
+  updateAudioButtonUI(entry);
 }
 
 function requestControl() {
@@ -3690,10 +3756,11 @@ function handleControlResponse(data) {
   if (prev && prev.active && prev.grantId === data.grantId) return; // duplicate belt-and-suspenders grant
   disposeViewerDecoder(prev);
   remoteSession.controlBySerial[serial] = {
-    active: true, grantId: data.grantId, lastAppliedSeq: -1, inputSeq: 0,
+    active: true, grantId: data.grantId, lastAppliedSeq: -1, lastAudioSeq: -1, inputSeq: 0,
     lastFrameW: 0, lastFrameH: 0, lastJpeg: null, orientation: null,
     useScrcpy: !!data.scrcpy && WebCodecsVideoDecoder.isSupported,
     decoder: null, decoderWriter: null,
+    audioMuted: false, audioDecoder: null, audioCtx: null, nextAudioTime: 0,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
 }
@@ -3762,6 +3829,89 @@ function handleScrcpyVideo(data) {
   } catch (_) {}
 }
 
+function playDecodedAudioData(entry, audioData) {
+  try {
+    if (entry.audioMuted || !entry.audioCtx) return;
+    if (entry.audioCtx.state === 'suspended') {
+      entry.audioCtx.resume().catch(() => {});
+    }
+    const chCount = audioData.numberOfChannels;
+    const frames = audioData.numberOfFrames;
+    const sampleRate = audioData.sampleRate;
+    const audioBuffer = entry.audioCtx.createBuffer(chCount, frames, sampleRate);
+    const isPlanar = audioData.format && audioData.format.endsWith('-planar');
+    if (isPlanar) {
+      for (let ch = 0; ch < chCount; ch++) {
+        const dest = audioBuffer.getChannelData(ch);
+        audioData.copyTo(dest, { planeIndex: ch, format: 'f32-planar' });
+      }
+    } else {
+      const interleaved = new Float32Array(frames * chCount);
+      audioData.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
+      for (let ch = 0; ch < chCount; ch++) {
+        const dest = audioBuffer.getChannelData(ch);
+        for (let i = 0; i < frames; i++) dest[i] = interleaved[i * chCount + ch];
+      }
+    }
+    const now = entry.audioCtx.currentTime;
+    // Keep playback smooth with a tiny 40ms jitter buffer; snap back if drift exceeds 250ms
+    if (!entry.nextAudioTime || entry.nextAudioTime < now || entry.nextAudioTime > now + 0.25) {
+      entry.nextAudioTime = now + 0.04;
+    }
+    const src = entry.audioCtx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.connect(entry.audioCtx.destination);
+    src.start(entry.nextAudioTime);
+    entry.nextAudioTime += audioBuffer.duration;
+  } catch (_) {
+  } finally {
+    try { audioData.close(); } catch (_) {}
+  }
+}
+
+function handleScrcpyAudio(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
+  const { serial } = data;
+  const entry = remoteSession.controlBySerial[serial];
+  if (!entry || !entry.active || data.grantId !== entry.grantId) return;
+  if (typeof data.seq !== 'number' || data.seq <= entry.lastAudioSeq) return;
+  entry.lastAudioSeq = data.seq;
+  if (entry.audioMuted || typeof AudioDecoder === 'undefined') return;
+
+  if (!entry.audioCtx) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      entry.audioCtx = new AudioCtx({ sampleRate: 48000 });
+    } catch (_) { return; }
+  }
+
+  if (!entry.audioDecoder) {
+    try {
+      entry.audioDecoder = new AudioDecoder({
+        output: (audioData) => playDecodedAudioData(entry, audioData),
+        error: (err) => debugLogPush(`remote (viewer): AudioDecoder error: ${err && err.message || err}`, 'warn'),
+      });
+      entry.audioDecoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+    } catch (err) {
+      debugLogPush(`remote (viewer): AudioDecoder init failed: ${err && err.message || err}`, 'warn');
+      entry.audioDecoder = null;
+      return;
+    }
+  }
+
+  if (data.type !== 'data' || !data.data) return;
+  try {
+    const bytes = base64ToUint8(data.data);
+    if (entry.audioDecoder.state === 'configured') {
+      entry.audioDecoder.decode(new EncodedAudioChunk({
+        type: 'key',
+        timestamp: data.pts != null ? Number(data.pts) : 0,
+        data: bytes,
+      }));
+    }
+  } catch (_) {}
+}
+
 function handleControlRevoked(data) {
   if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
   const { serial } = data;
@@ -3825,10 +3975,12 @@ function renderControlTab() {
       if (img) img.src = entry.lastJpeg ? ('data:image/jpeg;base64,' + entry.lastJpeg) : '';
     }
     setOrientationBadge(entry.orientation);
+    updateAudioButtonUI(entry);
   } else {
     setControlStatus(serial ? 'Not in control' : 'Select a device to request control');
     if (reqBtn) { reqBtn.classList.remove('hidden'); reqBtn.disabled = !serial; }
     relBtn?.classList.add('hidden');
+    updateAudioButtonUI(null);
     screenWrap?.classList.add('hidden');
     sidePanel?.classList.add('hidden');
     canvas?.classList.add('hidden');
@@ -5556,6 +5708,7 @@ window.requestControl = requestControl;
 window.releaseControl = releaseControl;
 window.sendControlKey = sendControlKey;
 window.sendControlText = sendControlText;
+window.toggleControlAudio = toggleControlAudio;
 window.grantControlRequest = grantControlRequest;
 window.denyControlRequest = denyControlRequest;
 window.stopControlSession = stopControlSession;
