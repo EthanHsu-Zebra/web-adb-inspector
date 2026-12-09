@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.36.0';
+const APP_VERSION = '1.37.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1738,23 +1738,104 @@ function makeRemoteActions(roomId, password, label, relayToken) {
   return actions;
 }
 
-// --- Remote Session: Host ---
-function startShareSession() {
-  if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
-  let relayToken = getRelayToken();
-  if (!relayToken) {
-    const entered = prompt('Enter your Pi Relay Access Token (saved in this browser):');
-    if (!entered || !entered.trim()) {
-      setStatus('Share cancelled — relay token required', 'warn');
+function getRelayHttpBaseUrl() {
+  return REMOTE_RELAY_URLS[0].replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/+$/, '');
+}
+
+async function verifyRelayToken(token) {
+  const t = (token || '').trim();
+  if (!t) return { ok: false, error: 'Please enter a relay token.' };
+  try {
+    const res = await fetch(`${getRelayHttpBaseUrl()}/auth/verify?token=${encodeURIComponent(t)}`, { cache: 'no-store' });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok && body.ok) return { ok: true, name: body.name || 'authorized' };
+    return { ok: false, error: res.status === 401 ? 'Invalid or revoked token.' : `Relay rejected token (HTTP ${res.status}).` };
+  } catch (err) {
+    return { ok: false, error: 'Could not reach Pi relay to verify token: ' + (err && err.message || err) };
+  }
+}
+
+function hideRelayTokenModal() {
+  const el = document.getElementById('relay-token-modal-overlay');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+
+// Modal prompt that verifies the token against the Pi relay before allowing Share to proceed.
+function showRelayTokenModal(initialError, onVerified) {
+  hideRelayTokenModal();
+  const overlay = document.createElement('div');
+  overlay.id = 'relay-token-modal-overlay';
+  overlay.className = 'modal-overlay';
+  overlay.onclick = (e) => { if (e.target === overlay) hideRelayTokenModal(); };
+
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  box.style.minWidth = '340px';
+  box.style.maxWidth = '460px';
+  box.innerHTML =
+    '<h3 style="margin:0 0 10px;font-size:18px;">Pi Relay Access Token</h3>' +
+    '<p style="font-size:13px;color:var(--muted);margin-bottom:12px;">Enter your assigned relay token to create a Share link. It will be verified with the Pi relay and saved in this browser.</p>' +
+    '<input id="relay-token-input" type="password" placeholder="Paste relay token..." value="' + esc(getRelayToken()) + '" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-family:monospace;font-size:12px;margin-bottom:8px;">' +
+    '<div id="relay-token-err" style="font-size:12px;color:var(--red);min-height:18px;margin-bottom:12px;">' + esc(initialError || '') + '</div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
+    '<button class="btn btn-sm" id="relay-token-cancel-btn">Cancel</button>' +
+    '<button class="btn" id="relay-token-submit-btn">Verify &amp; Share</button></div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+
+  const input = document.getElementById('relay-token-input');
+  const errEl = document.getElementById('relay-token-err');
+  const submitBtn = document.getElementById('relay-token-submit-btn');
+  const cancelBtn = document.getElementById('relay-token-cancel-btn');
+
+  async function submit() {
+    const val = (input.value || '').trim();
+    if (!val) { errEl.textContent = 'Please enter a relay token.'; return; }
+    errEl.textContent = '';
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Verifying...';
+    const check = await verifyRelayToken(val);
+    if (!check.ok) {
+      errEl.textContent = check.error;
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Verify & Share';
+      input.focus();
       return;
     }
-    relayToken = entered.trim();
-    setRelayToken(relayToken);
+    setRelayToken(val);
+    hideRelayTokenModal();
+    onVerified(val, check.name);
   }
+
+  submitBtn.onclick = submit;
+  cancelBtn.onclick = () => { hideRelayTokenModal(); setStatus('Share cancelled', 'warn'); };
+  input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
+  input.focus();
+}
+
+// --- Remote Session: Host ---
+async function startShareSession() {
+  if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
+  const savedToken = getRelayToken();
+  if (!savedToken) {
+    showRelayTokenModal('', (validToken, tokenName) => startShareSessionWithToken(validToken, tokenName));
+    return;
+  }
+  setStatus('Verifying Pi relay token...', 'info');
+  const check = await verifyRelayToken(savedToken);
+  if (!check.ok) {
+    showRelayTokenModal(check.error, (validToken, tokenName) => startShareSessionWithToken(validToken, tokenName));
+    return;
+  }
+  startShareSessionWithToken(savedToken, check.name);
+}
+
+function startShareSessionWithToken(relayToken, tokenName) {
+  if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
   const roomId = genRoomId();
   const password = genPassword();
   const actions = makeRemoteActions(roomId, password, 'host', relayToken);
-  remoteSession = { role: 'host', room: null, roomId, password, relayToken, viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
+  remoteSession = { role: 'host', room: null, roomId, password, relayToken, tokenName: tokenName || '', viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
 
   actions.hello.onMessage = (data, ctx) => handleViewerHello(data, ctx.peerId);
   actions.cmdRequest.onMessage = (data, ctx) => handleRemoteCmdRequest(data, ctx.peerId);
@@ -3424,9 +3505,11 @@ function showShareModal() {
     '<div style="display:flex;gap:6px;margin-bottom:12px;">' +
     '<input id="share-link-input" type="text" readonly value="' + esc(link) + '" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:monospace;font-size:12px;">' +
     '<button class="btn btn-sm" id="share-copy-btn">Copy</button></div>' +
-    '<div style="font-size:12px;color:var(--muted);margin-bottom:16px;">Connected viewers: <span id="share-viewer-count">0</span></div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:16px;">' +
+    (remoteSession.tokenName ? ('Token: <strong style="color:var(--text);">' + esc(remoteSession.tokenName) + '</strong> &middot; ') : '') +
+    'Connected viewers: <span id="share-viewer-count">0</span></div>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">' +
-    '<button class="btn btn-sm" id="share-token-btn" title="Update saved Pi Relay Access Token">Relay Token</button>' +
+    '<button class="btn btn-sm" id="share-token-btn" title="Change or update Pi Relay Access Token">Change Token</button>' +
     '<button class="btn btn-sm" id="share-regen-btn">Regenerate Link</button>' +
     '<button class="btn btn-sm" id="share-stop-btn" style="color:var(--red);">Stop Sharing</button>' +
     '<button class="btn" id="share-close-btn">Done</button></div>';
@@ -3436,12 +3519,12 @@ function showShareModal() {
   document.getElementById('share-copy-btn').onclick = () => {
     navigator.clipboard.writeText(link).then(() => setStatus('Link copied', 'ok')).catch(() => {});
   };
-  document.getElementById('share-token-btn').onclick = async () => {
-    const updated = prompt('Enter new Pi Relay Access Token:', getRelayToken());
-    if (updated === null) return;
-    setRelayToken(updated.trim());
-    await stopShareSession();
-    if (updated.trim()) startShareSession();
+  document.getElementById('share-token-btn').onclick = () => {
+    hideShareModal();
+    showRelayTokenModal('', async (validToken, tokenName) => {
+      await stopShareSession();
+      startShareSessionWithToken(validToken, tokenName);
+    });
   };
   document.getElementById('share-regen-btn').onclick = async () => { await stopShareSession(); startShareSession(); };
   document.getElementById('share-stop-btn').onclick = () => stopShareSession();

@@ -1,6 +1,6 @@
 import { createServer } from 'http';
 import { timingSafeEqual } from 'crypto';
-import { appendFileSync, existsSync, mkdirSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'fs';
 import { dirname } from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 
@@ -12,8 +12,8 @@ const MAX_PAYLOAD_BYTES = process.env.MAX_PAYLOAD_BYTES ? parseInt(process.env.M
 const MAX_TOPICS_PER_CLIENT = process.env.MAX_TOPICS_PER_CLIENT ? parseInt(process.env.MAX_TOPICS_PER_CLIENT, 10) : 5;
 const SUBSCRIBE_TIMEOUT_MS = process.env.SUBSCRIBE_TIMEOUT_MS ? parseInt(process.env.SUBSCRIBE_TIMEOUT_MS, 10) : 10000;
 const TOPIC_PREFIX = process.env.TOPIC_PREFIX ?? 'webadb-';
-const RELAY_TOKEN = (process.env.RELAY_TOKEN || '').trim();
-const RELAY_TOKEN_BUF = RELAY_TOKEN ? Buffer.from(RELAY_TOKEN, 'utf8') : null;
+const LEGACY_RELAY_TOKEN = (process.env.RELAY_TOKEN || '').trim();
+const TOKENS_FILE = (process.env.TOKENS_FILE || '').trim();
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
@@ -22,7 +22,7 @@ const TRAFFIC_LOG_PATH = process.env.TRAFFIC_LOG_PATH || '';
 const PING_INTERVAL_MS = 25000;
 
 const CSV_HEADER =
-  'record_type,start_time,end_time,duration_sec,topic,client_ip,peer_ips,origin,user_agent,msgs_in,msgs_out,bytes_in,bytes_out\n';
+  'record_type,start_time,end_time,duration_sec,topic,token_name,client_ip,peer_ips,origin,user_agent,msgs_in,msgs_out,bytes_in,bytes_out\n';
 
 function csvEscape(val) {
   const s = val == null ? '' : String(val);
@@ -51,23 +51,66 @@ function getClientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-function isTokenValid(req) {
-  if (!RELAY_TOKEN_BUF) return true;
-  let token = '';
+// Hot-reloaded token store: array of { name, buf }
+let cachedTokens = [];
+let cachedTokensMtimeMs = -1;
+
+function loadTokens() {
+  if (TOKENS_FILE) {
+    try {
+      const st = statSync(TOKENS_FILE);
+      if (st.mtimeMs !== cachedTokensMtimeMs) {
+        const parsed = JSON.parse(readFileSync(TOKENS_FILE, 'utf8'));
+        const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.tokens) ? parsed.tokens : []);
+        cachedTokens = list
+          .filter((e) => e && typeof e.token === 'string' && e.token.trim().length > 0 && e.revoked !== true)
+          .map((e) => ({
+            name: typeof e.name === 'string' && e.name.trim() ? e.name.trim() : 'unnamed',
+            buf: Buffer.from(e.token.trim(), 'utf8'),
+          }));
+        cachedTokensMtimeMs = st.mtimeMs;
+        console.log(`[relay] loaded ${cachedTokens.length} active token(s) from ${TOKENS_FILE}`);
+      }
+      return { authEnabled: true, entries: cachedTokens };
+    } catch (err) {
+      console.error(`[relay] failed to read TOKENS_FILE (${TOKENS_FILE}):`, err.message);
+      return { authEnabled: true, entries: [] };
+    }
+  }
+  if (LEGACY_RELAY_TOKEN) {
+    if (cachedTokens.length === 0) {
+      cachedTokens = [{ name: 'default', buf: Buffer.from(LEGACY_RELAY_TOKEN, 'utf8') }];
+    }
+    return { authEnabled: true, entries: cachedTokens };
+  }
+  return { authEnabled: false, entries: [] };
+}
+
+function authenticateToken(tokenStr) {
+  const { authEnabled, entries } = loadTokens();
+  if (!authEnabled) return { ok: true, name: 'open' };
+  if (typeof tokenStr !== 'string' || !tokenStr.trim()) return { ok: false, name: '' };
+  const providedBuf = Buffer.from(tokenStr.trim(), 'utf8');
+  for (const entry of entries) {
+    if (providedBuf.length === entry.buf.length && timingSafeEqual(providedBuf, entry.buf)) {
+      return { ok: true, name: entry.name };
+    }
+  }
+  return { ok: false, name: '' };
+}
+
+function extractTokenFromReq(req) {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
-    token = url.searchParams.get('token') || '';
+    return url.searchParams.get('token') || '';
   } catch (_) {
-    return false;
+    return '';
   }
-  const providedBuf = Buffer.from(token, 'utf8');
-  if (providedBuf.length !== RELAY_TOKEN_BUF.length) return false;
-  return timingSafeEqual(providedBuf, RELAY_TOKEN_BUF);
 }
 
 // topic -> Set<WebSocket>
 const topics = new Map();
-// topic -> { startTime, ips: Set<string>, msgs: number, bytes: number }
+// topic -> { startTime, ips: Set<string>, tokenNames: Set<string>, msgs: number, bytes: number }
 const roomStats = new Map();
 // ip -> active socket count
 const connectionsByIp = new Map();
@@ -103,6 +146,7 @@ function flushRoomIfEmpty(topic) {
       endTime.toISOString(),
       durationSec,
       topic,
+      Array.from(stats.tokenNames).join(';'),
       ips[0] || '',
       ips.join(' <-> '),
       '',
@@ -146,6 +190,7 @@ function cleanupClient(ws) {
     endTime.toISOString(),
     durationSec,
     joinedTopics.join(';'),
+    ws._tokenName,
     ws._clientIp,
     Array.from(peerIps).join(';'),
     ws._origin,
@@ -167,6 +212,38 @@ function cleanupClient(ws) {
 }
 
 const httpServer = createServer((req, res) => {
+  const origin = req.headers.origin || '';
+  const url = new URL(req.url || '/', 'http://localhost');
+
+  if (url.pathname === '/auth/verify') {
+    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' };
+    if (origin && isOriginAllowed(origin)) {
+      headers['access-control-allow-origin'] = origin;
+      headers['vary'] = 'Origin';
+    }
+    if (req.method === 'OPTIONS') {
+      headers['access-control-allow-methods'] = 'GET, OPTIONS';
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
+    if (origin && !isOriginAllowed(origin)) {
+      res.writeHead(403, headers);
+      res.end(JSON.stringify({ ok: false, error: 'origin_not_allowed' }));
+      return;
+    }
+    const auth = authenticateToken(url.searchParams.get('token') || '');
+    if (!auth.ok) {
+      console.warn(`[relay] verify failed ip=${getClientIp(req)}`);
+      res.writeHead(401, headers);
+      res.end(JSON.stringify({ ok: false, error: 'invalid_token' }));
+      return;
+    }
+    res.writeHead(200, headers);
+    res.end(JSON.stringify({ ok: true, name: auth.name }));
+    return;
+  }
+
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.end('web-adb-inspector relay: ok\n');
 });
@@ -189,7 +266,8 @@ httpServer.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  if (!isTokenValid(req)) {
+  const auth = authenticateToken(extractTokenFromReq(req));
+  if (!auth.ok) {
     console.warn(`[relay] rejected invalid/missing token ip=${ip}`);
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
     socket.destroy();
@@ -202,6 +280,7 @@ httpServer.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
+  req._tokenName = auth.name;
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
   });
@@ -216,6 +295,7 @@ wss.on('connection', (ws, req) => {
   ws._topics = new Set();
   ws._startTime = new Date();
   ws._clientIp = ip;
+  ws._tokenName = req._tokenName || 'unknown';
   ws._origin = req.headers.origin || '';
   ws._userAgent = (req.headers['user-agent'] || '').slice(0, 120);
   ws._msgsIn = 0;
@@ -223,7 +303,6 @@ wss.on('connection', (ws, req) => {
   ws._bytesIn = 0;
   ws._bytesOut = 0;
 
-  // Drop idle/unsubscribed sockets that never join a valid room
   ws._subTimer = setTimeout(() => {
     if (ws._topics.size === 0) {
       cleanupClient(ws);
@@ -267,10 +346,11 @@ wss.on('connection', (ws, req) => {
       subs.add(ws);
       let rs = roomStats.get(topic);
       if (!rs) {
-        rs = { startTime: new Date(), ips: new Set(), msgs: 0, bytes: 0 };
+        rs = { startTime: new Date(), ips: new Set(), tokenNames: new Set(), msgs: 0, bytes: 0 };
         roomStats.set(topic, rs);
       }
       rs.ips.add(ws._clientIp);
+      rs.tokenNames.add(ws._tokenName);
       return;
     }
 
@@ -324,9 +404,10 @@ const statsTimer = setInterval(() => {
   console.log(`[relay] clients=${wss.clients.size} topics=${topics.size}`);
 }, 60000);
 
+const initialAuth = loadTokens();
 httpServer.listen(PORT, HOST, () => {
   console.log(
-    `[relay] listening on ${HOST}:${PORT} (auth=${RELAY_TOKEN_BUF ? 'token' : 'open'}, maxConn=${MAX_CONNECTIONS}, maxPerIp=${MAX_CONNECTIONS_PER_IP}, trafficLog=${TRAFFIC_LOG_PATH || 'disabled'})`
+    `[relay] listening on ${HOST}:${PORT} (auth=${initialAuth.authEnabled ? `tokens:${initialAuth.entries.length}` : 'open'}, maxConn=${MAX_CONNECTIONS}, maxPerIp=${MAX_CONNECTIONS_PER_IP}, trafficLog=${TRAFFIC_LOG_PATH || 'disabled'})`
   );
 });
 
