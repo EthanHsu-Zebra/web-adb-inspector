@@ -43,18 +43,30 @@ Keep that terminal window open while using **`+ ADB Bridge`**.
 
 ## Optional: Auto-Start Silently on Windows Login
 
-Run this once in PowerShell (adjust the path if you cloned elsewhere) to start the bridge silently in the background every time you sign into Windows:
+The included `start-hidden.vbs` launches `node.exe server.mjs` silently with no console window.
 
+**Enable auto-start (run once in PowerShell, adjusting the path if you cloned elsewhere):**
 ```powershell
-$action = New-ScheduledTaskAction -Execute "node.exe" -Argument "C:\Projects\web-adb-inspector\adb-bridge\server.mjs" -WorkingDirectory "C:\Projects\web-adb-inspector\adb-bridge"
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName "WebAdbInspectorBridge" -Action $action -Trigger $trigger -Settings $settings -Description "Localhost WebSocket bridge for Web ADB Inspector"
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument '"C:\Projects\web-adb-inspector\adb-bridge\start-hidden.vbs"' -WorkingDirectory "C:\Projects\web-adb-inspector\adb-bridge"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "WebAdbInspectorBridge" -Action $action -Trigger $trigger -Settings $settings -Description "Silent localhost WebSocket bridge for Web ADB Inspector" -Force
+Start-ScheduledTask -TaskName "WebAdbInspectorBridge"
 ```
 
-To remove it later:
+**Disable auto-start (keeps the task, stops future login starts):**
+```powershell
+Disable-ScheduledTask -TaskName "WebAdbInspectorBridge"
+```
+
+**Remove auto-start completely:**
 ```powershell
 Unregister-ScheduledTask -TaskName "WebAdbInspectorBridge" -Confirm:$false
+```
+
+**Stop the currently running background bridge process:**
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like "*adb-bridge*server.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId }
 ```
 
 ---
