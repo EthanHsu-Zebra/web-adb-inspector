@@ -1,5 +1,5 @@
 import { createServer } from 'http';
-import { timingSafeEqual } from 'crypto';
+import { randomBytes, timingSafeEqual } from 'crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'fs';
 import { dirname } from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -11,6 +11,8 @@ const MAX_CONNECTIONS_PER_IP = process.env.MAX_CONNECTIONS_PER_IP ? parseInt(pro
 const MAX_PAYLOAD_BYTES = process.env.MAX_PAYLOAD_BYTES ? parseInt(process.env.MAX_PAYLOAD_BYTES, 10) : 16 * 1024 * 1024;
 const MAX_TOPICS_PER_CLIENT = process.env.MAX_TOPICS_PER_CLIENT ? parseInt(process.env.MAX_TOPICS_PER_CLIENT, 10) : 5;
 const SUBSCRIBE_TIMEOUT_MS = process.env.SUBSCRIBE_TIMEOUT_MS ? parseInt(process.env.SUBSCRIBE_TIMEOUT_MS, 10) : 10000;
+const VIEWER_TICKET_TTL_MS = process.env.VIEWER_TICKET_TTL_MS ? parseInt(process.env.VIEWER_TICKET_TTL_MS, 10) : 12 * 60 * 60 * 1000;
+const MAX_VIEWER_TICKETS = 500;
 const TOPIC_PREFIX = process.env.TOPIC_PREFIX ?? 'webadb-';
 const LEGACY_RELAY_TOKEN = (process.env.RELAY_TOKEN || '').trim();
 const TOKENS_FILE = (process.env.TOKENS_FILE || '').trim();
@@ -51,9 +53,19 @@ function getClientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-// Hot-reloaded token store: array of { name, buf }
+// Hot-reloaded host token store: array of { name, buf }
 let cachedTokens = [];
 let cachedTokensMtimeMs = -1;
+
+// Room-scoped short-lived viewer tickets: ticket -> { topic, ownerName, expiresAt }
+const viewerTickets = new Map();
+
+function pruneExpiredTickets() {
+  const now = Date.now();
+  for (const [ticket, info] of viewerTickets) {
+    if (info.expiresAt <= now) viewerTickets.delete(ticket);
+  }
+}
 
 function loadTokens() {
   if (TOKENS_FILE) {
@@ -69,7 +81,7 @@ function loadTokens() {
             buf: Buffer.from(e.token.trim(), 'utf8'),
           }));
         cachedTokensMtimeMs = st.mtimeMs;
-        console.log(`[relay] loaded ${cachedTokens.length} active token(s) from ${TOKENS_FILE}`);
+        console.log(`[relay] loaded ${cachedTokens.length} active host token(s) from ${TOKENS_FILE}`);
       }
       return { authEnabled: true, entries: cachedTokens };
     } catch (err) {
@@ -86,7 +98,8 @@ function loadTokens() {
   return { authEnabled: false, entries: [] };
 }
 
-function authenticateToken(tokenStr) {
+// Host-only token verification (never accepts viewer tickets)
+function authenticateHostToken(tokenStr) {
   const { authEnabled, entries } = loadTokens();
   if (!authEnabled) return { ok: true, name: 'open' };
   if (typeof tokenStr !== 'string' || !tokenStr.trim()) return { ok: false, name: '' };
@@ -97,6 +110,29 @@ function authenticateToken(tokenStr) {
     }
   }
   return { ok: false, name: '' };
+}
+
+// WebSocket auth: accepts either a host token (any webadb-* topic) OR a valid viewer ticket (one room only)
+function authenticateWsToken(tokenStr) {
+  const hostAuth = authenticateHostToken(tokenStr);
+  if (hostAuth.ok) {
+    return { ok: true, role: 'host', name: hostAuth.name, allowedTopic: null, ticket: null };
+  }
+  const t = typeof tokenStr === 'string' ? tokenStr.trim() : '';
+  if (t.startsWith('vt_')) {
+    const info = viewerTickets.get(t);
+    if (info && info.expiresAt > Date.now()) {
+      return {
+        ok: true,
+        role: 'viewer',
+        name: info.ownerName + ':viewer',
+        allowedTopic: info.topic,
+        ticket: t,
+      };
+    }
+    if (info) viewerTickets.delete(t);
+  }
+  return { ok: false, role: '', name: '', allowedTopic: null, ticket: null };
 }
 
 function extractTokenFromReq(req) {
@@ -211,18 +247,28 @@ function cleanupClient(ws) {
   ws._topics.clear();
 }
 
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: MAX_PAYLOAD_BYTES,
+});
+
+function buildCorsHeaders(origin) {
+  const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' };
+  if (origin && isOriginAllowed(origin)) {
+    headers['access-control-allow-origin'] = origin;
+    headers['vary'] = 'Origin';
+  }
+  return headers;
+}
+
 const httpServer = createServer((req, res) => {
   const origin = req.headers.origin || '';
   const url = new URL(req.url || '/', 'http://localhost');
 
-  if (url.pathname === '/auth/verify') {
-    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' };
-    if (origin && isOriginAllowed(origin)) {
-      headers['access-control-allow-origin'] = origin;
-      headers['vary'] = 'Origin';
-    }
+  if (url.pathname === '/auth/verify' || url.pathname === '/auth/room-ticket' || url.pathname === '/auth/revoke-ticket') {
+    const headers = buildCorsHeaders(origin);
     if (req.method === 'OPTIONS') {
-      headers['access-control-allow-methods'] = 'GET, OPTIONS';
+      headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
       res.writeHead(204, headers);
       res.end();
       return;
@@ -232,25 +278,64 @@ const httpServer = createServer((req, res) => {
       res.end(JSON.stringify({ ok: false, error: 'origin_not_allowed' }));
       return;
     }
-    const auth = authenticateToken(url.searchParams.get('token') || '');
+    const auth = authenticateHostToken(url.searchParams.get('token') || '');
     if (!auth.ok) {
-      console.warn(`[relay] verify failed ip=${getClientIp(req)}`);
+      console.warn(`[relay] ${url.pathname} rejected ip=${getClientIp(req)}`);
       res.writeHead(401, headers);
       res.end(JSON.stringify({ ok: false, error: 'invalid_token' }));
       return;
     }
-    res.writeHead(200, headers);
-    res.end(JSON.stringify({ ok: true, name: auth.name }));
-    return;
+
+    if (url.pathname === '/auth/verify') {
+      res.writeHead(200, headers);
+      res.end(JSON.stringify({ ok: true, name: auth.name }));
+      return;
+    }
+
+    if (url.pathname === '/auth/room-ticket') {
+      const roomId = (url.searchParams.get('roomId') || '').trim();
+      if (!/^[a-zA-Z0-9_-]{6,64}$/.test(roomId)) {
+        res.writeHead(400, headers);
+        res.end(JSON.stringify({ ok: false, error: 'invalid_room_id' }));
+        return;
+      }
+      pruneExpiredTickets();
+      if (viewerTickets.size >= MAX_VIEWER_TICKETS) {
+        const oldestKey = viewerTickets.keys().next().value;
+        if (oldestKey) viewerTickets.delete(oldestKey);
+      }
+      const ticket = 'vt_' + randomBytes(18).toString('hex');
+      const topic = 'webadb-fallback-' + roomId;
+      viewerTickets.set(ticket, {
+        topic,
+        ownerName: auth.name,
+        expiresAt: Date.now() + VIEWER_TICKET_TTL_MS,
+      });
+      res.writeHead(200, headers);
+      res.end(JSON.stringify({ ok: true, ticket, name: auth.name, expiresInSec: Math.round(VIEWER_TICKET_TTL_MS / 1000) }));
+      return;
+    }
+
+    if (url.pathname === '/auth/revoke-ticket') {
+      const ticket = (url.searchParams.get('ticket') || '').trim();
+      if (ticket) {
+        viewerTickets.delete(ticket);
+        // Disconnect any viewer currently using this ticket
+        for (const ws of wss.clients) {
+          if (ws._ticket === ticket) {
+            cleanupClient(ws);
+            try { ws.close(4001, 'ticket revoked'); } catch (_) {}
+          }
+        }
+      }
+      res.writeHead(200, headers);
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
   }
 
   res.writeHead(200, { 'content-type': 'text/plain' });
   res.end('web-adb-inspector relay: ok\n');
-});
-
-const wss = new WebSocketServer({
-  noServer: true,
-  maxPayload: MAX_PAYLOAD_BYTES,
 });
 
 httpServer.on('upgrade', (req, socket, head) => {
@@ -266,7 +351,7 @@ httpServer.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  const auth = authenticateToken(extractTokenFromReq(req));
+  const auth = authenticateWsToken(extractTokenFromReq(req));
   if (!auth.ok) {
     console.warn(`[relay] rejected invalid/missing token ip=${ip}`);
     socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -280,7 +365,7 @@ httpServer.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  req._tokenName = auth.name;
+  req._auth = auth;
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
   });
@@ -290,12 +375,15 @@ wss.on('connection', (ws, req) => {
   const ip = getClientIp(req);
   connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
 
+  const auth = req._auth || {};
   ws._isAlive = true;
   ws._cleanedUp = false;
   ws._topics = new Set();
   ws._startTime = new Date();
   ws._clientIp = ip;
-  ws._tokenName = req._tokenName || 'unknown';
+  ws._tokenName = auth.name || 'unknown';
+  ws._allowedTopic = auth.allowedTopic || null;
+  ws._ticket = auth.ticket || null;
   ws._origin = req.headers.origin || '';
   ws._userAgent = (req.headers['user-agent'] || '').slice(0, 120);
   ws._msgsIn = 0;
@@ -329,6 +417,8 @@ wss.on('connection', (ws, req) => {
 
     const { type, topic, payload } = msg;
     if (!isValidTopic(topic)) return;
+    // Viewer tickets are strictly locked to their single assigned room topic
+    if (ws._allowedTopic && topic !== ws._allowedTopic) return;
 
     if (type === 'subscribe') {
       if (ws._topics.has(topic)) return;
@@ -401,7 +491,8 @@ const pingTimer = setInterval(() => {
 }, PING_INTERVAL_MS);
 
 const statsTimer = setInterval(() => {
-  console.log(`[relay] clients=${wss.clients.size} topics=${topics.size}`);
+  pruneExpiredTickets();
+  console.log(`[relay] clients=${wss.clients.size} topics=${topics.size} viewerTickets=${viewerTickets.size}`);
 }, 60000);
 
 const initialAuth = loadTokens();

@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.37.0';
+const APP_VERSION = '1.38.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1830,12 +1830,42 @@ async function startShareSession() {
   startShareSessionWithToken(savedToken, check.name);
 }
 
-function startShareSessionWithToken(relayToken, tokenName) {
+async function mintViewerTicket(hostToken, roomId) {
+  try {
+    const res = await fetch(
+      `${getRelayHttpBaseUrl()}/auth/room-ticket?token=${encodeURIComponent(hostToken)}&roomId=${encodeURIComponent(roomId)}`,
+      { method: 'POST', cache: 'no-store' }
+    );
+    const body = await res.json().catch(() => ({}));
+    if (res.ok && body.ok && body.ticket) return { ok: true, ticket: body.ticket };
+    return { ok: false, error: res.status === 401 ? 'Invalid or revoked host token.' : `Could not create viewer ticket (HTTP ${res.status}).` };
+  } catch (err) {
+    return { ok: false, error: 'Could not reach Pi relay: ' + (err && err.message || err) };
+  }
+}
+
+async function revokeViewerTicket(hostToken, ticket) {
+  if (!hostToken || !ticket) return;
+  try {
+    await fetch(
+      `${getRelayHttpBaseUrl()}/auth/revoke-ticket?token=${encodeURIComponent(hostToken)}&ticket=${encodeURIComponent(ticket)}`,
+      { method: 'POST', cache: 'no-store' }
+    );
+  } catch (_) {}
+}
+
+async function startShareSessionWithToken(relayToken, tokenName) {
   if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
   const roomId = genRoomId();
   const password = genPassword();
+  setStatus('Creating room ticket on Pi relay...', 'info');
+  const minted = await mintViewerTicket(relayToken, roomId);
+  if (!minted.ok) {
+    showRelayTokenModal(minted.error, (validToken, name) => startShareSessionWithToken(validToken, name));
+    return;
+  }
   const actions = makeRemoteActions(roomId, password, 'host', relayToken);
-  remoteSession = { role: 'host', room: null, roomId, password, relayToken, tokenName: tokenName || '', viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
+  remoteSession = { role: 'host', room: null, roomId, password, relayToken, viewerTicket: minted.ticket, tokenName: tokenName || '', viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
 
   actions.hello.onMessage = (data, ctx) => handleViewerHello(data, ctx.peerId);
   actions.cmdRequest.onMessage = (data, ctx) => handleRemoteCmdRequest(data, ctx.peerId);
@@ -1908,6 +1938,7 @@ async function stopShareSession() {
   if (remoteSession.viewerPruneInterval) clearInterval(remoteSession.viewerPruneInterval);
   try { remoteSession.actions.bye.send({ reason: 'host_stopped' }); } catch (_) {}
   await new Promise((res) => setTimeout(res, 200));
+  await revokeViewerTicket(remoteSession.relayToken, remoteSession.viewerTicket);
   try { remoteSession.actions._fallback.close(); } catch (_) {}
   remoteSession = null;
   hideShareModal();
@@ -3490,8 +3521,9 @@ async function handleLongScreenshotRequest(data, peerId) {
 
 function showShareModal() {
   hideShareModal();
-  const tokenPart = remoteSession.relayToken ? ('&rt=' + encodeURIComponent(remoteSession.relayToken)) : '';
-  const link = location.origin + location.pathname + '#room=' + remoteSession.roomId + '&key=' + remoteSession.password + tokenPart;
+  // Share link carries ONLY the room-scoped viewer ticket (vt_), NEVER the host's private relay token
+  const ticketPart = remoteSession.viewerTicket ? ('&vt=' + encodeURIComponent(remoteSession.viewerTicket)) : '';
+  const link = location.origin + location.pathname + '#room=' + remoteSession.roomId + '&key=' + remoteSession.password + ticketPart;
   const overlay = document.createElement('div');
   overlay.id = 'share-modal-overlay';
   overlay.className = 'modal-overlay';
@@ -3564,9 +3596,9 @@ function initRemoteViewerIfLinked() {
   const rm = hash.match(/room=([^&]+)/);
   const km = hash.match(/key=([^&]+)/);
   if (!rm || !km) return false;
-  const rtm = hash.match(/rt=([^&]+)/);
-  const relayToken = rtm ? decodeURIComponent(rtm[1]) : getRelayToken();
-  joinAsViewer(decodeURIComponent(rm[1]), decodeURIComponent(km[1]), relayToken);
+  const vtm = hash.match(/vt=([^&]+)/);
+  const viewerTicket = vtm ? decodeURIComponent(vtm[1]) : '';
+  joinAsViewer(decodeURIComponent(rm[1]), decodeURIComponent(km[1]), viewerTicket);
   return true;
 }
 
