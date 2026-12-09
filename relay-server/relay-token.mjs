@@ -31,19 +31,21 @@ function formatBytes(b) {
 }
 
 function printHelp() {
-  console.log(`Usage: sudo relay-token <command> [name]
+  console.log(`Usage: sudo relay-token <command> [args]
 
 Commands:
-  add <name>       Create a new named token (takes effect immediately)
-  list             List all tokens and their status
-  rotate <name>    Generate a new token value for an existing name
-  revoke <name>    Revoke a named token immediately (no restart needed)
-  delete <name>    Permanently remove a named token entry
-  usage            Show total relayed traffic grouped by token name`);
+  add <name>              Create a new named token (takes effect immediately)
+  list                    List all tokens and their status
+  rename <old> <new>      Rename an existing token (keeps the same token value)
+  rotate <name>           Generate a new token value for an existing name
+  revoke <name>           Revoke a named token immediately (no restart needed)
+  delete <name>           Permanently remove a named token entry
+  usage                   Show total relayed traffic grouped by token name`);
 }
 
-const [, , cmd, rawName] = process.argv;
+const [, , cmd, rawName, rawNewName] = process.argv;
 const name = (rawName || '').trim();
+const newName = (rawNewName || '').trim();
 
 if (!cmd || cmd === '-h' || cmd === '--help') {
   printHelp();
@@ -82,6 +84,28 @@ if (cmd === 'list') {
       (t.revoked ? '(revoked)' : t.token)
     );
   }
+  process.exit(0);
+}
+
+if (cmd === 'rename') {
+  if (!name || !newName) {
+    console.error('Error: usage: sudo relay-token rename <old-name> <new-name>');
+    process.exit(1);
+  }
+  const store = loadStore();
+  const entry = store.tokens.find((t) => t.name === name);
+  if (!entry) {
+    console.error(`Error: token "${name}" not found.`);
+    process.exit(1);
+  }
+  if (store.tokens.some((t) => t.name === newName)) {
+    console.error(`Error: token "${newName}" already exists.`);
+    process.exit(1);
+  }
+  entry.name = newName;
+  entry.renamedAt = new Date().toISOString();
+  saveStore(store);
+  console.log(`Renamed token "${name}" -> "${newName}" (takes effect immediately, token value unchanged).`);
   process.exit(0);
 }
 
