@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.39.0';
+const APP_VERSION = '1.39.1';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1086,14 +1086,27 @@ function renderDeviceList() {
       list.appendChild(card);
     }
   }
-  // Render available (button-disconnected) devices
-  if (availableDevices.size === 0) {
+  // Render available (Ready to Connect WebUSB) devices, hiding any physical device
+  // already connected via WebUSB or ADB Bridge (matched by key, USB serial, or ro.serialno).
+  const connectedSerials = new Set();
+  for (const [cKey, cInfo] of connectedDevices) {
+    connectedSerials.add(cKey);
+    if (cInfo._hwSerial) connectedSerials.add(cInfo._hwSerial);
+    if (cInfo._usbId?.serial) connectedSerials.add(cInfo._usbId.serial);
+  }
+  const visibleAvailable = [];
+  for (const [serial, info] of availableDevices) {
+    const usbSer = info._usbId && info._usbId.serial ? info._usbId.serial : '';
+    if (connectedSerials.has(serial) || (usbSer && connectedSerials.has(usbSer))) continue;
+    visibleAvailable.push([serial, info]);
+  }
+  if (visibleAvailable.length === 0) {
     availSection.classList.add('hidden');
   } else {
     availSection.classList.remove('hidden');
     const availList = document.getElementById('available-list');
     availList.innerHTML = '';
-    for (const [serial, info] of availableDevices) {
+    for (const [serial, info] of visibleAvailable) {
       const nick = deviceNicknames[serial] || '';
       const displaySerial = info._usbId && info._usbId.serial ? info._usbId.serial : serial;
       const checked = selectedAvailableSerials.has(serial) ? 'checked' : '';
@@ -6011,6 +6024,125 @@ function showAdbBridgeHelpModal(errMsg) {
   document.getElementById('adb-bridge-retry-btn').onclick = () => { hideAdbBridgeModal(); connectAdbBridge(); };
 }
 
+async function attachSingleBridgeDevice(serverClient, dev) {
+  const transport = await serverClient.createTransport({ transportId: dev.transportId });
+  const adb = new Adb(transport);
+  let hwSerial = '';
+  let displayName = dev.model || dev.serial;
+  let manufacturer = '';
+  try {
+    hwSerial = (await adb.getProp('ro.serialno')).trim();
+    const brand = (await adb.getProp('ro.product.brand')).trim();
+    const model = (await adb.getProp('ro.product.model')).trim();
+    manufacturer = (await adb.getProp('ro.product.odm.manufacturer')).trim() || (await adb.getProp('ro.product.manufacturer')).trim();
+    if (brand || model) displayName = (brand + ' ' + model).trim();
+  } catch (_) {}
+
+  const tag = dev.serial.includes(':') ? 'TCP' : 'ADB';
+  const key = dev.serial.includes(':') ? dev.serial : (hwSerial || dev.serial);
+  if (connectedDevices.has(key)) {
+    try { await transport.close(); } catch (_) {}
+    selectDevice(key);
+    setStatus(`Already connected: ${displayName}`, 'info');
+    return;
+  }
+
+  const hbKey = 'hb-' + key;
+  if (window[hbKey]) clearInterval(window[hbKey]);
+  window[hbKey] = setInterval(async () => {
+    if (!connectedDevices.has(key)) { clearInterval(window[hbKey]); delete window[hbKey]; return; }
+    try {
+      await Promise.race([
+        adb.getProp('ro.build.id'),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
+      ]);
+    } catch (_) {
+      clearInterval(window[hbKey]);
+      delete window[hbKey];
+      if (connectedDevices.has(key)) {
+        try { transport.close(); } catch (_) {}
+        connectedDevices.delete(key);
+        notifyDeviceRemoved(key);
+        if (activeSerial === key) activeSerial = connectedDevices.size > 0 ? connectedDevices.keys().next().value : null;
+        renderDeviceList();
+        setStatus(`ADB Bridge device disconnected: ${displayName}`, 'warn');
+      }
+    }
+  }, 4000);
+
+  connectedDevices.set(key, {
+    adb,
+    usbDevice: null,
+    transport,
+    _displayName: `${displayName} [${tag}]`,
+    _manufacturer: manufacturer,
+    _hwSerial: hwSerial || (dev.serial.includes(':') ? '' : dev.serial),
+    _usbId: null,
+    _viaBridge: true,
+    _transportId: dev.transportId,
+  });
+  debugLogPush(`connectAdbBridge: connected ${key} (hwSerial=${hwSerial || '?'}, ${displayName}, mfr=${manufacturer || 'unknown'}, via=${tag})`, 'ok');
+  renderDeviceList();
+  selectDevice(key);
+  setStatus(`Connected ${displayName} [${tag}] via ADB Bridge`, 'ok');
+}
+
+function showAdbBridgePickerModal(serverClient, devices) {
+  hideAdbBridgeModal();
+  const overlay = document.createElement('div');
+  overlay.id = 'adb-bridge-modal-overlay';
+  overlay.className = 'modal-overlay';
+  overlay.onclick = (e) => { if (e.target === overlay) hideAdbBridgeModal(); };
+
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  box.style.minWidth = '360px';
+  box.style.maxWidth = '520px';
+
+  const rowsHtml = devices.map((dev, idx) => {
+    const isTcp = dev.serial.includes(':');
+    const tag = isTcp ? 'TCP' : 'USB';
+    const already = connectedDevices.has(dev.serial) ||
+      Array.from(connectedDevices.values()).some((c) => c._hwSerial && c._hwSerial === dev.serial);
+    const title = dev.model ? `${dev.model} (${tag})` : `${dev.serial} (${tag})`;
+    return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:var(--bg);">
+      <div style="min-width:0;">
+        <div style="font-size:13px;font-weight:600;color:var(--text);">${esc(title)}</div>
+        <div style="font-size:11px;font-family:monospace;color:var(--muted);overflow:hidden;text-overflow:ellipsis;">${esc(dev.serial)}</div>
+      </div>
+      <button class="btn btn-sm" data-bridge-idx="${idx}" ${already ? 'disabled' : ''}>${already ? 'Connected' : 'Connect'}</button>
+    </div>`;
+  }).join('');
+
+  box.innerHTML =
+    '<h3 style="margin:0 0 10px;font-size:18px;">Select ADB Device to Connect</h3>' +
+    '<p style="font-size:12px;color:var(--muted);margin-bottom:12px;">Pick one device from your local <code>adb</code> server (USB, Wi-Fi TCP/IP, or emulator):</p>' +
+    '<div>' + rowsHtml + '</div>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">' +
+    '<button class="btn btn-sm" id="adb-bridge-close-btn">Close</button></div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+
+  document.getElementById('adb-bridge-close-btn').onclick = hideAdbBridgeModal;
+  box.querySelectorAll('button[data-bridge-idx]').forEach((btn) => {
+    btn.onclick = async () => {
+      const dev = devices[parseInt(btn.getAttribute('data-bridge-idx'), 10)];
+      if (!dev) return;
+      btn.disabled = true;
+      btn.textContent = 'Connecting...';
+      try {
+        await attachSingleBridgeDevice(serverClient, dev);
+        hideAdbBridgeModal();
+      } catch (err) {
+        debugLogPush(`connectAdbBridge: failed to attach ${dev.serial}: ${err && err.message || err}`, 'err');
+        setStatus('Failed to connect ' + dev.serial + ': ' + (err && err.message || err), 'err');
+        btn.disabled = false;
+        btn.textContent = 'Connect';
+      }
+    };
+  });
+}
+
 async function connectAdbBridge() {
   if (isViewerMode()) return;
   setStatus('Checking local ADB Bridge (127.0.0.1:5038)...', 'info');
@@ -6034,76 +6166,8 @@ async function connectAdbBridge() {
       setStatus('ADB Bridge connected, but `adb devices` has no online devices', 'warn');
       return;
     }
-
-    let added = 0;
-    let firstNewSerial = null;
-    for (const dev of devices) {
-      try {
-        const transport = await serverClient.createTransport({ transportId: dev.transportId });
-        const adb = new Adb(transport);
-        let adbSerial = dev.serial;
-        let displayName = dev.model || dev.serial;
-        let manufacturer = '';
-        try {
-          const roSerial = (await adb.getProp('ro.serialno')).trim();
-          if (roSerial && !dev.serial.includes(':')) adbSerial = roSerial;
-          const brand = (await adb.getProp('ro.product.brand')).trim();
-          const model = (await adb.getProp('ro.product.model')).trim();
-          manufacturer = (await adb.getProp('ro.product.odm.manufacturer')).trim() || (await adb.getProp('ro.product.manufacturer')).trim();
-          if (brand || model) displayName = (brand + ' ' + model).trim();
-        } catch (_) {}
-
-        const tag = dev.serial.includes(':') ? 'TCP' : 'ADB';
-        const key = dev.serial.includes(':') ? dev.serial : adbSerial;
-        if (connectedDevices.has(key)) {
-          try { await transport.close(); } catch (_) {}
-          continue;
-        }
-
-        const hbKey = 'hb-' + key;
-        if (window[hbKey]) clearInterval(window[hbKey]);
-        window[hbKey] = setInterval(async () => {
-          if (!connectedDevices.has(key)) { clearInterval(window[hbKey]); delete window[hbKey]; return; }
-          try {
-            await Promise.race([
-              adb.getProp('ro.build.id'),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
-            ]);
-          } catch (_) {
-            clearInterval(window[hbKey]);
-            delete window[hbKey];
-            if (connectedDevices.has(key)) {
-              try { transport.close(); } catch (_) {}
-              connectedDevices.delete(key);
-              notifyDeviceRemoved(key);
-              if (activeSerial === key) activeSerial = connectedDevices.size > 0 ? connectedDevices.keys().next().value : null;
-              renderDeviceList();
-              setStatus(`ADB Bridge device disconnected: ${displayName}`, 'warn');
-            }
-          }
-        }, 4000);
-
-        connectedDevices.set(key, {
-          adb,
-          usbDevice: null,
-          transport,
-          _displayName: `${displayName} [${tag}]`,
-          _manufacturer: manufacturer,
-          _usbId: null,
-          _viaBridge: true,
-          _transportId: dev.transportId,
-        });
-        added++;
-        if (!firstNewSerial) firstNewSerial = key;
-        debugLogPush(`connectAdbBridge: connected ${key} (${displayName}, mfr=${manufacturer || 'unknown'}, via=${tag})`, 'ok');
-      } catch (err) {
-        debugLogPush(`connectAdbBridge: failed to attach ${dev.serial}: ${err && err.message || err}`, 'err');
-      }
-    }
-
-    renderDeviceList();
-    if (firstNewSerial) selectDevice(firstNewSerial);
-    setStatus(added > 0 ? `Connected ${added} device(s) via ADB Bridge` : 'All ADB server devices already connected', 'ok');
+    setStatus(`Found ${devices.length} device(s) on local adb server`, 'info');
+    showAdbBridgePickerModal(serverClient, devices);
   } catch (err) {
     debugLogPush(`connectAdbBridge failed: ${err && err.message || err}`, 'err');
     setStatus('ADB Bridge error: ' + (err && err.message || err), 'err');
