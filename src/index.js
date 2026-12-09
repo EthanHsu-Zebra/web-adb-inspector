@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.35.0';
+const APP_VERSION = '1.35.1';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -2324,6 +2324,7 @@ async function startScrcpySession(peerId, serial, grantId, qualityKey) {
             remoteSession.actions.scrcpyAudio.send({
               serial,
               grantId,
+              gen,
               seq: audioSeq++,
               type: packet.type,
               pts: packet.pts != null ? packet.pts.toString() : undefined,
@@ -2358,6 +2359,7 @@ async function startScrcpySession(peerId, serial, grantId, qualityKey) {
       remoteSession.actions.scrcpyVideo.send({
         serial,
         grantId,
+        gen,
         seq: cur.seq,
         type: packet.type,
         keyframe: !!packet.keyframe,
@@ -3704,6 +3706,7 @@ function disposeViewerDecoder(entry) {
   try { entry.audioCtx?.close?.(); } catch (_) {}
   entry.decoder = null;
   entry.decoderWriter = null;
+  entry.decoderConfigured = false;
   entry.audioDecoder = null;
   entry.audioCtx = null;
   entry.nextAudioTime = 0;
@@ -3738,9 +3741,9 @@ function changeControlQuality(quality) {
   try { localStorage.setItem('wai_scrcpy_quality', q); } catch (_) {}
   const entry = getActiveControlEntry();
   if (entry && entry.useScrcpy) {
-    // Reset decoder cleanly so the restarted stream's new SPS/PPS & resolution decode immediately
-    disposeViewerDecoder(entry);
-    entry.lastAudioSeq = -1;
+    // Do NOT dispose the decoder early — in-flight P-frames from the old stream would
+    // hit a fresh unconfigured decoder and error it out. Instead, let handleScrcpyVideo
+    // switch cleanly when the host's new streamGeneration (gen) sends its configuration packet.
     sendInputEvent('setQuality', { quality: q });
   }
 }
@@ -3815,7 +3818,8 @@ function handleControlResponse(data) {
     active: true, grantId: data.grantId, lastAppliedSeq: -1, lastAudioSeq: -1, inputSeq: 0,
     lastFrameW: 0, lastFrameH: 0, lastJpeg: null, orientation: null,
     useScrcpy: !!data.scrcpy && WebCodecsVideoDecoder.isSupported,
-    decoder: null, decoderWriter: null,
+    decoder: null, decoderWriter: null, decoderConfigured: false,
+    streamGen: null, audioStreamGen: null,
     audioMuted: false, audioDecoder: null, audioCtx: null, nextAudioTime: 0,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
@@ -3846,11 +3850,29 @@ function handleScrcpyVideo(data) {
   const { serial } = data;
   const entry = remoteSession.controlBySerial[serial];
   if (!entry || !entry.active || data.grantId !== entry.grantId) return;
+
+  // Handle stream generation switches (e.g. live quality preset change):
+  // ignore stale packets from an older generation, and cleanly reset decoder on a newer one.
+  const pktGen = typeof data.gen === 'number' ? data.gen : 0;
+  if (entry.streamGen !== null && pktGen < entry.streamGen) return;
+  if (entry.streamGen !== pktGen) {
+    try { entry.decoderWriter?.releaseLock?.(); } catch (_) {}
+    try { entry.decoder?.dispose?.(); } catch (_) {}
+    entry.decoder = null;
+    entry.decoderWriter = null;
+    entry.decoderConfigured = false;
+    entry.streamGen = pktGen;
+    entry.lastAppliedSeq = -1;
+  }
+
   if (typeof data.seq !== 'number' || data.seq <= entry.lastAppliedSeq) return;
   entry.lastAppliedSeq = data.seq;
   if (data.w) entry.lastFrameW = data.w;
   if (data.h) entry.lastFrameH = data.h;
   entry.useScrcpy = true;
+
+  // Never feed a delta/data frame to an unconfigured decoder — wait for configuration packet first.
+  if (!entry.decoderConfigured && data.type !== 'configuration') return;
 
   if (!entry.decoder) {
     const canvas = document.getElementById('control-screen-canvas');
@@ -3881,6 +3903,7 @@ function handleScrcpyVideo(data) {
     const packet = data.type === 'configuration'
       ? { type: 'configuration', data: bytes }
       : { type: 'data', keyframe: !!data.keyframe, pts: data.pts != null ? BigInt(data.pts) : undefined, data: bytes };
+    if (data.type === 'configuration') entry.decoderConfigured = true;
     entry.decoderWriter.write(packet).catch(() => {});
   } catch (_) {}
 }
@@ -3930,6 +3953,13 @@ function handleScrcpyAudio(data) {
   const { serial } = data;
   const entry = remoteSession.controlBySerial[serial];
   if (!entry || !entry.active || data.grantId !== entry.grantId) return;
+  const pktGen = typeof data.gen === 'number' ? data.gen : 0;
+  if (entry.audioStreamGen !== null && pktGen < entry.audioStreamGen) return;
+  if (entry.audioStreamGen !== pktGen) {
+    entry.audioStreamGen = pktGen;
+    entry.lastAudioSeq = -1;
+    entry.nextAudioTime = 0;
+  }
   if (typeof data.seq !== 'number' || data.seq <= entry.lastAudioSeq) return;
   entry.lastAudioSeq = data.seq;
   if (entry.audioMuted || typeof AudioDecoder === 'undefined') return;
