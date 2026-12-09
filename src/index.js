@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.31.1';
+const APP_VERSION = '1.32.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -12,7 +12,6 @@ import {
 } from '@yume-chan/adb-daemon-webusb';
 import AdbWebCredentialStore from '@yume-chan/adb-credential-web';
 import { TextDecoderStream, ConcatStringStream, ConcatBufferStream } from '@yume-chan/stream-extra';
-import { joinRoom } from '@trystero-p2p/ws-relay';
 
 // --- Global State ---
 const credentialStore = new AdbWebCredentialStore('web-adb-inspector');
@@ -59,40 +58,12 @@ const hostTabHtmlCache = {};
 const deviceNicknames = (() => { try { return JSON.parse(localStorage.getItem('device-nicknames') || '{}'); } catch { return {}; } })();
 let fontSizeLevel = (() => { try { return parseInt(localStorage.getItem('font-size-level') || '0', 10); } catch { return 0; } })();
 
-// --- Remote Session (WebRTC sharing, host or viewer role) ---
+// --- Remote Session (self-hosted Pi OS WSS relay, host or viewer role) ---
 const REMOTE_APP_ID = 'web-adb-inspector-v1';
-// Free/shared public TURN relay (Open Relay Project) — fallback for when direct
-// STUN-only P2P fails (symmetric NAT, restrictive corporate firewalls that block
-// UDP). Port 443/TCP variant is included specifically so TURN traffic can blend
-// in with ordinary HTTPS on networks that block other UDP/TCP ports outright.
-// NOTE (2026-08-10 TURN investigation): trystero's peer.mjs already prepends its
-// own defaultIceServers (Google + Cloudflare STUN) ahead of this array — see
-// `iceServers: defaultIceServers.concat(turnConfig ?? [])` in
-// @trystero-p2p/core/dist/peer.mjs — so STUN/srflx gathering was never actually
-// missing. The explicit stun: entry below is therefore likely redundant today;
-// it's kept anyway as a defensive, explicit fallback in case a future trystero
-// version changes that default. The turns: (TURN-over-TLS) entry is speculative:
-// Open Relay's own marketing claims "Support TURNS + SSL to allow connections
-// through deep packet inspection firewalls," but no example configuration found
-// (their docs, blog, or third-party integration guides) actually shows a turns:
-// URL — it may only exist on their paid/API-key dynamic-credential tier, not
-// this free static-credential one. Adding it costs nothing (a browser silently
-// ignores an iceServers entry that doesn't work) so it's included on the chance
-// it helps; do not assume it's confirmed functional. See TURN_RELIABILITY_ANALYSIS.md.
-const REMOTE_TURN_CONFIG = [
-  { urls: 'stun:openrelay.metered.ca:80' },
-  { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-  { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-];
-// Signaling: self-hosted relay (relay-server/, deployed on Render), not public Nostr
-// relays. Three rounds of public-relay debugging (2026-08-04, see PROJECT_CONTEXT.md
-// section 12) found they're unreliable for a quick 1:1 host/viewer rendezvous —
-// rate-limiting under repeated use, and independent random relay selection meaning
-// host and viewer often shared no relay in common. A dedicated relay we control removes
-// both problems entirely.
-const REMOTE_RELAY_URLS = ['wss://web-adb-inspector-relay.onrender.com'];
+// All remote session traffic (end-to-end AES-GCM encrypted with the room password
+// from the share link fragment) flows exclusively through our always-on Pi OS relay
+// exposed via Tailscale Funnel — zero 3rd-party WebRTC/STUN/TURN/Render dependencies.
+const REMOTE_RELAY_URLS = ['wss://ethanpi.taila6c3d0.ts.net'];
 // Viewer presence: how often each viewer sends viewerHeartbeat, and how long a peer can
 // go without ANY sign of life (heartbeat, hello, or a real trystero P2P join) before the
 // host prunes it from remoteSession.viewers. See startShareSession()'s prune interval —
@@ -1597,16 +1568,22 @@ async function deriveFallbackKey(password) {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password));
   return crypto.subtle.importKey('raw', hash, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
+function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 async function encryptForFallback(key, obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plain = new TextEncoder().encode(JSON.stringify(obj));
   const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
-  return { iv: Array.from(iv), ct: Array.from(new Uint8Array(cipher)) };
+  return { iv: uint8ToBase64(iv), ct: uint8ToBase64(new Uint8Array(cipher)) };
 }
 async function decryptFromFallback(key, payload) {
-  const plain = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: new Uint8Array(payload.iv) }, key, new Uint8Array(payload.ct)
-  );
+  const iv = typeof payload.iv === 'string' ? base64ToUint8(payload.iv) : new Uint8Array(payload.iv);
+  const ct = typeof payload.ct === 'string' ? base64ToUint8(payload.ct) : new Uint8Array(payload.ct);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
   return JSON.parse(new TextDecoder().decode(plain));
 }
 
@@ -1689,7 +1666,10 @@ function createFallbackChannel(roomId, password, sessionId, label) {
 // and by registering `real.onMessage` exactly once at creation (never reassigned —
 // this also structurally rules out ever repeating the earlier getter/setter-mismatch
 // bug, v1.10.x, since callers now only ever touch `dispatchers`, never `real.onMessage`).
-function makeRemoteActions(room, roomId, password, label) {
+// Creates the remote action table backed solely by our Pi OS encrypted WSS relay.
+// All messages are end-to-end AES-GCM encrypted with the room password and routed
+// through REMOTE_RELAY_URLS[0], with requestId-based dedup and per-tab sessionId.
+function makeRemoteActions(roomId, password, label) {
   const sessionId = crypto.randomUUID();
   const fallback = createFallbackChannel(roomId, password, sessionId, label);
   const seenRequestKeys = new Set();
@@ -1711,60 +1691,10 @@ function makeRemoteActions(room, roomId, password, label) {
     deliver(action, data, { peerId: envelope.from });
   });
 
-  // screenFrame/inputEvent were originally P2P-only, then made fully dual-transport
-  // (2026-08-11) after a P2P-less viewer's screen never worked at all — the grant/deny
-  // round trip worked (dual-transport), but no frame or tap ever arrived. That fixed
-  // correctness but hurt speed: encryptForFallback() JSON.stringifies the whole
-  // envelope, runs AES-GCM, then JSON.stringifies the ciphertext AGAIN as a plain array
-  // of numbers — all synchronous main-thread work that scales with payload size, paid
-  // on every single frame even when P2P is working fine, directly competing with the
-  // fps this feature needs. Fixed properly by making it adaptive: skip the fallback
-  // send for these two actions specifically when room.getPeers() shows an active P2P
-  // connection to this exact target already — falling back only for a target with no
-  // such entry (unknown, or genuinely fallback-only/Zscaler-style). Gets both: full
-  // speed when P2P works, full reliability when it doesn't.
-  //
-  // v1.27.11: the same adaptive skip extended to a second group of actions, after the
-  // self-hosted relay's free-tier bandwidth allowance was exhausted (in part, it turned
-  // out, by this very code always sending a full duplicate of every message through the
-  // relay even when a healthy direct P2P connection already delivered it). Every
-  // request/response action with no independent retry/timeout on the caller side
-  // (cmdRequest, apkTransfer*, controlRequest, longScreenshotRequest, etc.) is
-  // deliberately left OUT of this set and keeps unconditionally dual-sending: if the one
-  // fallback copy skipped here happened to be the only copy that would have arrived (P2P
-  // reported connected at send time, then dropped moments later), a lost one-shot
-  // command/response has no way to recover and would hang silently. The actions added
-  // here don't have that problem — each one is either periodicaly re-sent on its own
-  // (viewerHeartbeat, hello's own join-time retry loop) or self-heals on the next natural
-  // state change (devicePush, tabDataPush, orientationStatus, bye) — so an occasional
-  // skipped-and-then-lost copy is a brief staleness, not a stuck UI. Note this only
-  // actually changes behavior for TARGETED sends (a specific already-P2P-connected
-  // viewer, e.g. late-join catch-up) — broadcast sends (no `opts.target`) already always
-  // fall through to the fallback unconditionally, since `targetHasP2P` requires a target
-  // to check in the first place, and a broadcast can't cheaply verify EVERY current
-  // viewer (not just one) already has P2P. Broadcast tabDataPush — the single largest
-  // payload (packages-tab HTML) and the main bandwidth driver — is unaffected by this
-  // change; that would need checking all-viewers-have-P2P, a separate, larger change.
-  const SKIP_FALLBACK_WHEN_P2P = new Set([
-    'screenFrame', 'inputEvent',
-    'devicePush', 'tabDataPush', 'hello', 'bye', 'orientationStatus', 'viewerHeartbeat',
-  ]);
-
   function wrap(name) {
-    const real = room.makeAction(name);
-    real.onMessage = (data, ctx) => deliver(name, data, ctx);
-    const skippable = SKIP_FALLBACK_WHEN_P2P.has(name);
     return {
       send: (data, opts) => {
-        // real.send() is async (trystero) — a plain try/catch around the call doesn't
-        // catch a later rejection, since the throw happens after this line already
-        // returned. Wrap in Promise.resolve() so a failed send can't become an
-        // unhandled-rejection console error.
-        try { Promise.resolve(real.send(data, opts)).catch(() => {}); } catch (_) {}
-        const targetHasP2P = opts?.target && !!room.getPeers()[opts.target];
-        if (!(skippable && targetHasP2P)) {
-          fallback.send({ action: name, from: sessionId, target: opts?.target, data });
-        }
+        fallback.send({ action: name, from: sessionId, target: opts?.target, data });
       },
       get onMessage() { return dispatchers[name]; },
       set onMessage(handler) { dispatchers[name] = handler; },
@@ -1782,99 +1712,13 @@ function makeRemoteActions(room, roomId, password, label) {
   return actions;
 }
 
-// joinRoom()'s 3rd-argument callbacks (onJoinError/onPeerHandshake) were never wired up
-// before — meaning any WebRTC handshake failure (e.g. a password/key mismatch, SDP
-// decrypt failure) was being silently swallowed with zero visibility, while everything
-// else (relay connectivity, topic/signaling) checked out fine. This surfaces those.
-function makeJoinCallbacks(label) {
-  return {
-    onJoinError: (err) => {
-      debugLogPush(`remote (${label}): JOIN ERROR: ${JSON.stringify(err)}`, 'err');
-    },
-    onPeerHandshake: (peerId) => {
-      debugLogPush(`remote (${label}): peer handshake completed: peerId=${peerId}`, 'ok');
-    },
-  };
-}
-
-// Diagnostic (2026-08-10 TURN investigation, superseded — kept for the ongoing-health
-// signal it still gives on an ALREADY-successful connection): this was written assuming
-// room.getPeers() would show an in-progress peer stuck mid-negotiation. Reading
-// @trystero-p2p/core's actual source (room.mjs) disproved that: a peer is only inserted
-// into activePeerMap — the map getPeers() reads — inside handshakeManager's onActivate
-// callback, which fires at the exact same moment as onPeerJoin. There is no public
-// trystero API that exposes a peer before it has already fully succeeded. That's why
-// every "ICE poll" log for a failing connection has always read "no peer connection
-// objects exist yet" — not because nothing was happening, but because this diagnostic
-// is structurally blind to anything that hasn't already succeeded. See
-// makeDiagnosticRTCPeerConnection() below for the replacement that actually sees failures.
-function pollIceState(room, label, maxTries) {
-  let tries = 0;
-  const iv = setInterval(() => {
-    tries++;
-    try {
-      const peers = room.getPeers();
-      const ids = Object.keys(peers);
-      if (ids.length === 0) {
-        debugLogPush(`remote (${label}): ICE poll #${tries} — no peer connection objects exist yet`, 'warn');
-      } else {
-        for (const id of ids) {
-          const pc = peers[id];
-          debugLogPush(`remote (${label}): ICE poll #${tries} peerId=${id} iceConnectionState=${pc.iceConnectionState} connectionState=${pc.connectionState} iceGatheringState=${pc.iceGatheringState}`, 'evt');
-        }
-      }
-    } catch (err) {
-      debugLogPush(`remote (${label}): ICE poll failed: ${err && err.message || err}`, 'err');
-    }
-    if (tries >= maxTries) clearInterval(iv);
-  }, 3000);
-}
-
-// Real failure diagnostic: trystero's peer.mjs does `new (rtcPolyfill ?? RTCPeerConnection)(...)`,
-// so passing our own class via `rtcPolyfill` lets us observe every ICE candidate and every
-// state transition for every connection attempt — successful or not — completely independent
-// of trystero's own bookkeeping (which, per the note on pollIceState above, only ever shows
-// already-successful peers). In particular `icecandidateerror` fires with a real error code/
-// text when a STUN/TURN server can't be reached or rejects a request (e.g. bad credentials,
-// server down, blocked by a firewall) — this is the one signal that can directly distinguish
-// "our TURN server is the problem" from "the network won't let TURN traffic through at all".
-let rtcDiagCounter = 0;
-function makeDiagnosticRTCPeerConnection(label) {
-  return class extends RTCPeerConnection {
-    constructor(config) {
-      super(config);
-      const connId = ++rtcDiagCounter;
-      debugLogPush(`remote (${label}): [rtc#${connId}] connection object created`, 'evt');
-      this.addEventListener('icecandidate', (e) => {
-        if (!e.candidate) { debugLogPush(`remote (${label}): [rtc#${connId}] ICE candidate gathering complete`, 'evt'); return; }
-        const typeMatch = /typ (\w+)/.exec(e.candidate.candidate);
-        debugLogPush(`remote (${label}): [rtc#${connId}] ICE candidate gathered: type=${typeMatch ? typeMatch[1] : '?'} proto=${e.candidate.protocol || '?'} address=${e.candidate.address || '?'}`, 'evt');
-      });
-      this.addEventListener('icecandidateerror', (e) => {
-        debugLogPush(`remote (${label}): [rtc#${connId}] ICE CANDIDATE ERROR: url=${e.url || '?'} errorCode=${e.errorCode || '?'} errorText=${e.errorText || '?'}`, 'err');
-      });
-      this.addEventListener('icegatheringstatechange', () => {
-        debugLogPush(`remote (${label}): [rtc#${connId}] iceGatheringState=${this.iceGatheringState}`, 'evt');
-      });
-      this.addEventListener('iceconnectionstatechange', () => {
-        debugLogPush(`remote (${label}): [rtc#${connId}] iceConnectionState=${this.iceConnectionState}`, this.iceConnectionState === 'failed' ? 'err' : this.iceConnectionState === 'connected' ? 'ok' : 'evt');
-      });
-      this.addEventListener('connectionstatechange', () => {
-        debugLogPush(`remote (${label}): [rtc#${connId}] connectionState=${this.connectionState}`, this.connectionState === 'failed' ? 'err' : this.connectionState === 'connected' ? 'ok' : 'evt');
-      });
-    }
-  };
-}
-
 // --- Remote Session: Host ---
 function startShareSession() {
   if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
   const roomId = genRoomId();
   const password = genPassword();
-  const room = joinRoom({ appId: REMOTE_APP_ID, password, turnConfig: REMOTE_TURN_CONFIG, rtcPolyfill: makeDiagnosticRTCPeerConnection('host'), relayConfig: { urls: REMOTE_RELAY_URLS, redundancy: REMOTE_RELAY_URLS.length, warnOnRelayFailure: true } }, roomId, makeJoinCallbacks('host'));
-  const actions = makeRemoteActions(room, roomId, password, 'host');
-  remoteSession = { role: 'host', room, roomId, password, viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
-  pollIceState(room, 'host', 60);
+  const actions = makeRemoteActions(roomId, password, 'host');
+  remoteSession = { role: 'host', room: null, roomId, password, viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
 
   actions.hello.onMessage = (data, ctx) => handleViewerHello(data, ctx.peerId);
   actions.cmdRequest.onMessage = (data, ctx) => handleRemoteCmdRequest(data, ctx.peerId);
@@ -1888,18 +1732,8 @@ function startShareSession() {
   actions.screenshotRequest.onMessage = (data, ctx) => handleScreenshotRequest(data, ctx.peerId);
   actions.longScreenshotRequest.onMessage = (data, ctx) => handleLongScreenshotRequest(data, ctx.peerId);
   actions.viewerHeartbeat.onMessage = (data, ctx) => registerViewerPresence(ctx.peerId, data);
-  room.onPeerJoin = (peerId) => {
-    debugLogPush(`remote (host): WebRTC peer joined: peerId=${peerId}`, 'ok');
-    // No payload here (raw trystero event) — if this peerId's sessionId alias isn't
-    // known yet, this briefly counts as its own entry until the next hello/heartbeat
-    // (already in flight — see joinAsViewer) resolves and merges it. See
-    // registerViewerPresence() above for the merge itself.
-    remoteSession.viewers.set(remoteSession.peerAliases.get(peerId) || peerId, Date.now());
-    updateShareModalViewerCount();
-  };
-  room.onPeerLeave = (peerId) => {
-    debugLogPush(`remote (host): WebRTC peer left: peerId=${peerId}`, 'warn');
-    handlePeerLeaveHost(peerId);
+  actions.bye.onMessage = (data, ctx) => {
+    if (data?.reason === 'viewer_left') handlePeerLeaveHost(ctx.peerId);
   };
   // Belt-and-suspenders for a real, previously-documented gap: room.onPeerLeave only
   // fires for a viewer trystero has an actual P2P connection to — a fallback-only viewer
@@ -1958,7 +1792,6 @@ async function stopShareSession() {
   try { remoteSession.actions.bye.send({ reason: 'host_stopped' }); } catch (_) {}
   await new Promise((res) => setTimeout(res, 200));
   try { remoteSession.actions._fallback.close(); } catch (_) {}
-  try { await remoteSession.room.leave(); } catch (_) {}
   remoteSession = null;
   hideShareModal();
   hideControlRequestPrompt();
@@ -3315,62 +3148,26 @@ function initRemoteViewerIfLinked() {
 }
 
 function joinAsViewer(roomId, password) {
-  debugLogPush(`remote (viewer): joining room=${roomId} appId=${REMOTE_APP_ID}`, 'evt');
-  const room = joinRoom({ appId: REMOTE_APP_ID, password, turnConfig: REMOTE_TURN_CONFIG, rtcPolyfill: makeDiagnosticRTCPeerConnection('viewer'), relayConfig: { urls: REMOTE_RELAY_URLS, redundancy: REMOTE_RELAY_URLS.length, warnOnRelayFailure: true } }, roomId, makeJoinCallbacks('viewer'));
-  const actions = makeRemoteActions(room, roomId, password, 'viewer');
+  debugLogPush(`remote (viewer): joining room=${roomId} appId=${REMOTE_APP_ID} relay=${REMOTE_RELAY_URLS[0]}`, 'evt');
+  const actions = makeRemoteActions(roomId, password, 'viewer');
   remoteSession = {
-    role: 'viewer', room, roomId, password, hostPeerId: null, actions,
+    role: 'viewer', room: null, roomId, password, hostPeerId: null, actions,
     pendingRequests: new Map(),
     pendingCompletions: new Map(),
     mirror: { activeSerial: null, connected: [], available: [], shellBySerial: {} },
     controlBySerial: {}, // serial -> {active, grantId, lastAppliedSeq, inputSeq, lastFrameW, lastFrameH, lastJpeg}
   };
-  pollIceState(room, 'viewer', 60);
 
-  // room.onPeerJoin only fires once trystero's P2P connection actually succeeds — on
-  // a network where it never does (see makeRemoteActions' fallback channel above),
-  // that event, and the hello.send() below that normally rides on it, would simply
-  // never happen. Broadcast hello proactively over the fallback channel too (a few
-  // times, since pub/sub doesn't buffer for a subscriber that joins the topic a
-  // moment late) so the host can identify and greet this viewer even with zero P2P.
+  // Broadcast hello proactively (a few times, in case host/viewer subscribe moments apart)
+  // so the host identifies and greets this viewer immediately.
   for (let i = 0; i < 4; i++) {
     setTimeout(() => { try { actions.hello.send({ appVersion: APP_VERSION, sessionId: actions._sessionId }); } catch (_) {} }, i * 2000);
   }
 
-  // Periodic proof-of-life for the host's viewer count/prune sweep (see VIEWER_STALE_MS's
-  // comment) — broadcasts (no target needed) so it works the same whether or not
-  // hostPeerId has been identified yet, and regardless of which transport is actually
-  // reachable. Cleared in leaveRemoteSession() and when the host disconnects.
-  //
-  // sessionId is included so the host can tell that a real trystero peerId and this
-  // fallback-channel sessionId are the SAME physical viewer (see makeRemoteActions'
-  // comment: every dual-transport message shows up with a DIFFERENT ctx.peerId
-  // depending on which transport happened to deliver it) — without it, one tab that's
-  // reachable over both P2P and the fallback relay gets counted as two viewers, since
-  // hello/heartbeat carry no requestId and so aren't deduped like cmdRequest/cmdResponse.
+  // Periodic proof-of-life for the host's viewer count/prune sweep.
   remoteSession.heartbeatInterval = setInterval(() => {
     try { actions.viewerHeartbeat.send({ sessionId: actions._sessionId }); } catch (_) {}
   }, VIEWER_HEARTBEAT_MS);
-
-  // A room can hold more than one viewer (mesh topology — every peer sees every other
-  // peer's onPeerJoin, not just the host's). Whoever connects first used to get blindly
-  // latched onto as "the host," which meant a viewer joining a room that already had
-  // another viewer in it could mistake that fellow viewer for the host — showing
-  // "Connected to host" while the device list stayed empty forever, since only the
-  // real host ever sends devicePush. Identify the host by that signal instead of by
-  // connection order: only devicePush (host-exclusive) sets hostPeerId.
-  room.onPeerJoin = (peerId) => {
-    debugLogPush(`remote (viewer): WebRTC peer joined: peerId=${peerId}`, 'ok');
-    try { actions.hello.send({ appVersion: APP_VERSION, sessionId: actions._sessionId }, { target: peerId }); } catch (_) {}
-    if (!remoteSession.hostPeerId) setViewerStatus('Peer connected, waiting for host...', 'connecting');
-  };
-  room.onPeerLeave = (peerId) => {
-    debugLogPush(`remote (viewer): WebRTC peer left: peerId=${peerId}`, 'warn');
-    if (peerId === remoteSession.hostPeerId) {
-      remoteSession.hostPeerId = null;
-      showHostDisconnectedBanner();
-    }
-  };
   actions.devicePush.onMessage = (data, ctx) => {
     if (!remoteSession.hostPeerId) {
       remoteSession.hostPeerId = ctx.peerId;
@@ -3460,7 +3257,6 @@ function leaveRemoteSession() {
     if (remoteSession.hostPeerId) remoteSession.actions.bye.send({ reason: 'viewer_left' }, { target: remoteSession.hostPeerId });
   } catch (_) {}
   try { remoteSession.actions._fallback.close(); } catch (_) {}
-  try { remoteSession.room.leave(); } catch (_) {}
   remoteSession = null;
   location.hash = '';
   location.reload();
