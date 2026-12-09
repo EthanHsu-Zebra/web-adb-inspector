@@ -1,4 +1,5 @@
 import { createServer } from 'http';
+import { timingSafeEqual } from 'crypto';
 import { appendFileSync, existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -6,9 +7,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8080;
 const MAX_CONNECTIONS = process.env.MAX_CONNECTIONS ? parseInt(process.env.MAX_CONNECTIONS, 10) : 100;
+const MAX_CONNECTIONS_PER_IP = process.env.MAX_CONNECTIONS_PER_IP ? parseInt(process.env.MAX_CONNECTIONS_PER_IP, 10) : 10;
 const MAX_PAYLOAD_BYTES = process.env.MAX_PAYLOAD_BYTES ? parseInt(process.env.MAX_PAYLOAD_BYTES, 10) : 16 * 1024 * 1024;
 const MAX_TOPICS_PER_CLIENT = process.env.MAX_TOPICS_PER_CLIENT ? parseInt(process.env.MAX_TOPICS_PER_CLIENT, 10) : 5;
+const SUBSCRIBE_TIMEOUT_MS = process.env.SUBSCRIBE_TIMEOUT_MS ? parseInt(process.env.SUBSCRIBE_TIMEOUT_MS, 10) : 10000;
 const TOPIC_PREFIX = process.env.TOPIC_PREFIX ?? 'webadb-';
+const RELAY_TOKEN = (process.env.RELAY_TOKEN || '').trim();
+const RELAY_TOKEN_BUF = RELAY_TOKEN ? Buffer.from(RELAY_TOKEN, 'utf8') : null;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
@@ -46,10 +51,26 @@ function getClientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
+function isTokenValid(req) {
+  if (!RELAY_TOKEN_BUF) return true;
+  let token = '';
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    token = url.searchParams.get('token') || '';
+  } catch (_) {
+    return false;
+  }
+  const providedBuf = Buffer.from(token, 'utf8');
+  if (providedBuf.length !== RELAY_TOKEN_BUF.length) return false;
+  return timingSafeEqual(providedBuf, RELAY_TOKEN_BUF);
+}
+
 // topic -> Set<WebSocket>
 const topics = new Map();
 // topic -> { startTime, ips: Set<string>, msgs: number, bytes: number }
 const roomStats = new Map();
+// ip -> active socket count
+const connectionsByIp = new Map();
 
 function isOriginAllowed(origin) {
   if (ALLOWED_ORIGINS.length === 0) return true;
@@ -97,6 +118,14 @@ function flushRoomIfEmpty(topic) {
 function cleanupClient(ws) {
   if (ws._cleanedUp) return;
   ws._cleanedUp = true;
+  if (ws._subTimer) {
+    clearTimeout(ws._subTimer);
+    ws._subTimer = null;
+  }
+
+  const prevIpCount = connectionsByIp.get(ws._clientIp) || 0;
+  if (prevIpCount <= 1) connectionsByIp.delete(ws._clientIp);
+  else connectionsByIp.set(ws._clientIp, prevIpCount - 1);
 
   const endTime = new Date();
   const durationSec = Math.max(0, Math.round((endTime - ws._startTime) / 1000));
@@ -148,14 +177,27 @@ const wss = new WebSocketServer({
 });
 
 httpServer.on('upgrade', (req, socket, head) => {
+  const ip = getClientIp(req);
   if (wss.clients.size >= MAX_CONNECTIONS) {
     socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
   }
+  if ((connectionsByIp.get(ip) || 0) >= MAX_CONNECTIONS_PER_IP) {
+    console.warn(`[relay] rejected per-ip limit ip=${ip}`);
+    socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (!isTokenValid(req)) {
+    console.warn(`[relay] rejected invalid/missing token ip=${ip}`);
+    socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   const origin = req.headers.origin;
   if (!isOriginAllowed(origin)) {
-    console.warn(`[relay] rejected origin=${origin || '(none)'} ip=${getClientIp(req)}`);
+    console.warn(`[relay] rejected origin=${origin || '(none)'} ip=${ip}`);
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -166,17 +208,28 @@ httpServer.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws, req) => {
+  const ip = getClientIp(req);
+  connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
+
   ws._isAlive = true;
   ws._cleanedUp = false;
   ws._topics = new Set();
   ws._startTime = new Date();
-  ws._clientIp = getClientIp(req);
+  ws._clientIp = ip;
   ws._origin = req.headers.origin || '';
   ws._userAgent = (req.headers['user-agent'] || '').slice(0, 120);
   ws._msgsIn = 0;
   ws._msgsOut = 0;
   ws._bytesIn = 0;
   ws._bytesOut = 0;
+
+  // Drop idle/unsubscribed sockets that never join a valid room
+  ws._subTimer = setTimeout(() => {
+    if (ws._topics.size === 0) {
+      cleanupClient(ws);
+      try { ws.close(1008, 'subscribe timeout'); } catch (_) {}
+    }
+  }, SUBSCRIBE_TIMEOUT_MS);
 
   ws.on('pong', () => {
     ws._isAlive = true;
@@ -202,6 +255,10 @@ wss.on('connection', (ws, req) => {
       if (ws._topics.has(topic)) return;
       if (ws._topics.size >= MAX_TOPICS_PER_CLIENT) return;
       ws._topics.add(topic);
+      if (ws._subTimer) {
+        clearTimeout(ws._subTimer);
+        ws._subTimer = null;
+      }
       let subs = topics.get(topic);
       if (!subs) {
         subs = new Set();
@@ -269,7 +326,7 @@ const statsTimer = setInterval(() => {
 
 httpServer.listen(PORT, HOST, () => {
   console.log(
-    `[relay] listening on ${HOST}:${PORT} (maxConnections=${MAX_CONNECTIONS}, maxPayload=${MAX_PAYLOAD_BYTES}, trafficLog=${TRAFFIC_LOG_PATH || 'disabled'})`
+    `[relay] listening on ${HOST}:${PORT} (auth=${RELAY_TOKEN_BUF ? 'token' : 'open'}, maxConn=${MAX_CONNECTIONS}, maxPerIp=${MAX_CONNECTIONS_PER_IP}, trafficLog=${TRAFFIC_LOG_PATH || 'disabled'})`
   );
 });
 

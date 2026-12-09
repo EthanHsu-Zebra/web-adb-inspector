@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.35.1';
+const APP_VERSION = '1.36.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1602,10 +1602,19 @@ async function decryptFromFallback(key, payload) {
   return JSON.parse(new TextDecoder().decode(plain));
 }
 
-// Raw WebSocket client speaking @trystero-p2p/ws-relay's subscribe/publish protocol
-// directly, scoped to one room via a derived topic name. Independent of trystero's
-// own use of the same relay for signaling — this never touches WebRTC at all.
-function createFallbackChannel(roomId, password, sessionId, label) {
+function getRelayToken() {
+  try { return (localStorage.getItem('wai_relay_token') || '').trim(); } catch (_) { return ''; }
+}
+function setRelayToken(token) {
+  try {
+    if (token) localStorage.setItem('wai_relay_token', token.trim());
+    else localStorage.removeItem('wai_relay_token');
+  } catch (_) {}
+}
+
+// Raw WebSocket client speaking the relay's subscribe/publish protocol directly,
+// scoped to one room via a derived topic name. Authenticated with the Pi relay token.
+function createFallbackChannel(roomId, password, sessionId, label, relayToken) {
   const topic = 'webadb-fallback-' + roomId;
   const keyPromise = deriveFallbackKey(password);
   let ws = null, ready = false, closed = false;
@@ -1620,7 +1629,9 @@ function createFallbackChannel(roomId, password, sessionId, label) {
   }
   function connect() {
     if (closed) return;
-    try { ws = new WebSocket(REMOTE_RELAY_URLS[0]); } catch (_) { setTimeout(connect, 3000); return; }
+    const baseUrl = REMOTE_RELAY_URLS[0];
+    const wsUrl = relayToken ? `${baseUrl}?token=${encodeURIComponent(relayToken)}` : baseUrl;
+    try { ws = new WebSocket(wsUrl); } catch (_) { setTimeout(connect, 3000); return; }
     ws.onopen = () => {
       ready = true;
       debugLogPush(`remote (${label}): fallback channel connected (topic=${topic})`, 'ok');
@@ -1684,9 +1695,9 @@ function createFallbackChannel(roomId, password, sessionId, label) {
 // Creates the remote action table backed solely by our Pi OS encrypted WSS relay.
 // All messages are end-to-end AES-GCM encrypted with the room password and routed
 // through REMOTE_RELAY_URLS[0], with requestId-based dedup and per-tab sessionId.
-function makeRemoteActions(roomId, password, label) {
+function makeRemoteActions(roomId, password, label, relayToken) {
   const sessionId = crypto.randomUUID();
-  const fallback = createFallbackChannel(roomId, password, sessionId, label);
+  const fallback = createFallbackChannel(roomId, password, sessionId, label, relayToken);
   const seenRequestKeys = new Set();
   const dispatchers = {};
 
@@ -1730,10 +1741,20 @@ function makeRemoteActions(roomId, password, label) {
 // --- Remote Session: Host ---
 function startShareSession() {
   if (remoteSession && remoteSession.role === 'host') { showShareModal(); return; }
+  let relayToken = getRelayToken();
+  if (!relayToken) {
+    const entered = prompt('Enter your Pi Relay Access Token (saved in this browser):');
+    if (!entered || !entered.trim()) {
+      setStatus('Share cancelled — relay token required', 'warn');
+      return;
+    }
+    relayToken = entered.trim();
+    setRelayToken(relayToken);
+  }
   const roomId = genRoomId();
   const password = genPassword();
-  const actions = makeRemoteActions(roomId, password, 'host');
-  remoteSession = { role: 'host', room: null, roomId, password, viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
+  const actions = makeRemoteActions(roomId, password, 'host', relayToken);
+  remoteSession = { role: 'host', room: null, roomId, password, relayToken, viewers: new Map(), peerAliases: new Map(), actions, controlBySerial: new Map(), controlRequestQueue: [], apkTransfers: new Map() };
 
   actions.hello.onMessage = (data, ctx) => handleViewerHello(data, ctx.peerId);
   actions.cmdRequest.onMessage = (data, ctx) => handleRemoteCmdRequest(data, ctx.peerId);
@@ -3388,7 +3409,8 @@ async function handleLongScreenshotRequest(data, peerId) {
 
 function showShareModal() {
   hideShareModal();
-  const link = location.origin + location.pathname + '#room=' + remoteSession.roomId + '&key=' + remoteSession.password;
+  const tokenPart = remoteSession.relayToken ? ('&rt=' + encodeURIComponent(remoteSession.relayToken)) : '';
+  const link = location.origin + location.pathname + '#room=' + remoteSession.roomId + '&key=' + remoteSession.password + tokenPart;
   const overlay = document.createElement('div');
   overlay.id = 'share-modal-overlay';
   overlay.className = 'modal-overlay';
@@ -3403,7 +3425,8 @@ function showShareModal() {
     '<input id="share-link-input" type="text" readonly value="' + esc(link) + '" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:monospace;font-size:12px;">' +
     '<button class="btn btn-sm" id="share-copy-btn">Copy</button></div>' +
     '<div style="font-size:12px;color:var(--muted);margin-bottom:16px;">Connected viewers: <span id="share-viewer-count">0</span></div>' +
-    '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">' +
+    '<button class="btn btn-sm" id="share-token-btn" title="Update saved Pi Relay Access Token">Relay Token</button>' +
     '<button class="btn btn-sm" id="share-regen-btn">Regenerate Link</button>' +
     '<button class="btn btn-sm" id="share-stop-btn" style="color:var(--red);">Stop Sharing</button>' +
     '<button class="btn" id="share-close-btn">Done</button></div>';
@@ -3412,6 +3435,13 @@ function showShareModal() {
 
   document.getElementById('share-copy-btn').onclick = () => {
     navigator.clipboard.writeText(link).then(() => setStatus('Link copied', 'ok')).catch(() => {});
+  };
+  document.getElementById('share-token-btn').onclick = async () => {
+    const updated = prompt('Enter new Pi Relay Access Token:', getRelayToken());
+    if (updated === null) return;
+    setRelayToken(updated.trim());
+    await stopShareSession();
+    if (updated.trim()) startShareSession();
   };
   document.getElementById('share-regen-btn').onclick = async () => { await stopShareSession(); startShareSession(); };
   document.getElementById('share-stop-btn').onclick = () => stopShareSession();
@@ -3451,13 +3481,15 @@ function initRemoteViewerIfLinked() {
   const rm = hash.match(/room=([^&]+)/);
   const km = hash.match(/key=([^&]+)/);
   if (!rm || !km) return false;
-  joinAsViewer(decodeURIComponent(rm[1]), decodeURIComponent(km[1]));
+  const rtm = hash.match(/rt=([^&]+)/);
+  const relayToken = rtm ? decodeURIComponent(rtm[1]) : getRelayToken();
+  joinAsViewer(decodeURIComponent(rm[1]), decodeURIComponent(km[1]), relayToken);
   return true;
 }
 
-function joinAsViewer(roomId, password) {
+function joinAsViewer(roomId, password, relayToken) {
   debugLogPush(`remote (viewer): joining room=${roomId} appId=${REMOTE_APP_ID} relay=${REMOTE_RELAY_URLS[0]}`, 'evt');
-  const actions = makeRemoteActions(roomId, password, 'viewer');
+  const actions = makeRemoteActions(roomId, password, 'viewer', relayToken);
   remoteSession = {
     role: 'viewer', room: null, roomId, password, hostPeerId: null, actions,
     pendingRequests: new Map(),
