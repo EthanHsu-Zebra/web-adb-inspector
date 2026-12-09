@@ -1,4 +1,6 @@
 import { createServer } from 'http';
+import { appendFileSync, existsSync, mkdirSync } from 'fs';
+import { dirname } from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 
 const HOST = process.env.HOST || '127.0.0.1';
@@ -11,10 +13,43 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+const TRAFFIC_LOG_PATH = process.env.TRAFFIC_LOG_PATH || '';
 const PING_INTERVAL_MS = 25000;
+
+const CSV_HEADER =
+  'record_type,start_time,end_time,duration_sec,topic,client_ip,peer_ips,origin,user_agent,msgs_in,msgs_out,bytes_in,bytes_out\n';
+
+function csvEscape(val) {
+  const s = val == null ? '' : String(val);
+  if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+function appendTrafficRow(fields) {
+  if (!TRAFFIC_LOG_PATH) return;
+  try {
+    if (!existsSync(TRAFFIC_LOG_PATH)) {
+      mkdirSync(dirname(TRAFFIC_LOG_PATH), { recursive: true });
+      appendFileSync(TRAFFIC_LOG_PATH, CSV_HEADER, 'utf8');
+    }
+    appendFileSync(TRAFFIC_LOG_PATH, fields.map(csvEscape).join(',') + '\n', 'utf8');
+  } catch (err) {
+    console.error('[relay] failed to write traffic log:', err.message);
+  }
+}
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
 
 // topic -> Set<WebSocket>
 const topics = new Map();
+// topic -> { startTime, ips: Set<string>, msgs: number, bytes: number }
+const roomStats = new Map();
 
 function isOriginAllowed(origin) {
   if (ALLOWED_ORIGINS.length === 0) return true;
@@ -31,12 +66,72 @@ function isValidTopic(topic) {
   );
 }
 
-function unsubscribeAll(ws) {
-  for (const topic of ws._topics) {
+function flushRoomIfEmpty(topic) {
+  const subs = topics.get(topic);
+  if (subs && subs.size > 0) return;
+  topics.delete(topic);
+  const stats = roomStats.get(topic);
+  if (stats) {
+    roomStats.delete(topic);
+    const endTime = new Date();
+    const durationSec = Math.max(0, Math.round((endTime - stats.startTime) / 1000));
+    const ips = Array.from(stats.ips);
+    appendTrafficRow([
+      'room',
+      stats.startTime.toISOString(),
+      endTime.toISOString(),
+      durationSec,
+      topic,
+      ips[0] || '',
+      ips.join(' <-> '),
+      '',
+      '',
+      stats.msgs,
+      stats.msgs,
+      stats.bytes,
+      stats.bytes,
+    ]);
+  }
+}
+
+function cleanupClient(ws) {
+  if (ws._cleanedUp) return;
+  ws._cleanedUp = true;
+
+  const endTime = new Date();
+  const durationSec = Math.max(0, Math.round((endTime - ws._startTime) / 1000));
+  const joinedTopics = Array.from(ws._topics);
+  const peerIps = new Set();
+  for (const topic of joinedTopics) {
+    const rs = roomStats.get(topic);
+    if (rs) {
+      for (const ip of rs.ips) {
+        if (ip !== ws._clientIp) peerIps.add(ip);
+      }
+    }
+  }
+
+  appendTrafficRow([
+    'client',
+    ws._startTime.toISOString(),
+    endTime.toISOString(),
+    durationSec,
+    joinedTopics.join(';'),
+    ws._clientIp,
+    Array.from(peerIps).join(';'),
+    ws._origin,
+    ws._userAgent,
+    ws._msgsIn,
+    ws._msgsOut,
+    ws._bytesIn,
+    ws._bytesOut,
+  ]);
+
+  for (const topic of joinedTopics) {
     const subs = topics.get(topic);
     if (subs) {
       subs.delete(ws);
-      if (subs.size === 0) topics.delete(topic);
+      flushRoomIfEmpty(topic);
     }
   }
   ws._topics.clear();
@@ -60,6 +155,7 @@ httpServer.on('upgrade', (req, socket, head) => {
   }
   const origin = req.headers.origin;
   if (!isOriginAllowed(origin)) {
+    console.warn(`[relay] rejected origin=${origin || '(none)'} ip=${getClientIp(req)}`);
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -69,15 +165,28 @@ httpServer.on('upgrade', (req, socket, head) => {
   });
 });
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws._isAlive = true;
+  ws._cleanedUp = false;
   ws._topics = new Set();
+  ws._startTime = new Date();
+  ws._clientIp = getClientIp(req);
+  ws._origin = req.headers.origin || '';
+  ws._userAgent = (req.headers['user-agent'] || '').slice(0, 120);
+  ws._msgsIn = 0;
+  ws._msgsOut = 0;
+  ws._bytesIn = 0;
+  ws._bytesOut = 0;
 
   ws.on('pong', () => {
     ws._isAlive = true;
   });
 
   ws.on('message', (raw) => {
+    const rawBytes = Buffer.isBuffer(raw) ? raw.length : Buffer.byteLength(String(raw));
+    ws._msgsIn++;
+    ws._bytesIn += rawBytes;
+
     let msg;
     try {
       msg = JSON.parse(raw.toString('utf8'));
@@ -99,6 +208,12 @@ wss.on('connection', (ws) => {
         topics.set(topic, subs);
       }
       subs.add(ws);
+      let rs = roomStats.get(topic);
+      if (!rs) {
+        rs = { startTime: new Date(), ips: new Set(), msgs: 0, bytes: 0 };
+        roomStats.set(topic, rs);
+      }
+      rs.ips.add(ws._clientIp);
       return;
     }
 
@@ -107,7 +222,7 @@ wss.on('connection', (ws) => {
       const subs = topics.get(topic);
       if (subs) {
         subs.delete(ws);
-        if (subs.size === 0) topics.delete(topic);
+        flushRoomIfEmpty(topic);
       }
       return;
     }
@@ -116,22 +231,30 @@ wss.on('connection', (ws) => {
       const subs = topics.get(topic);
       if (!subs || subs.size === 0) return;
       const out = JSON.stringify({ topic, payload });
+      const outBytes = Buffer.byteLength(out);
+      const rs = roomStats.get(topic);
+      if (rs) {
+        rs.msgs++;
+        rs.bytes += outBytes;
+      }
       for (const client of subs) {
         if (client !== ws && client.readyState === WebSocket.OPEN) {
           client.send(out);
+          client._msgsOut++;
+          client._bytesOut += outBytes;
         }
       }
     }
   });
 
-  ws.on('close', () => unsubscribeAll(ws));
-  ws.on('error', () => unsubscribeAll(ws));
+  ws.on('close', () => cleanupClient(ws));
+  ws.on('error', () => cleanupClient(ws));
 });
 
 const pingTimer = setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws._isAlive) {
-      unsubscribeAll(ws);
+      cleanupClient(ws);
       ws.terminate();
       continue;
     }
@@ -145,13 +268,16 @@ const statsTimer = setInterval(() => {
 }, 60000);
 
 httpServer.listen(PORT, HOST, () => {
-  console.log(`[relay] listening on ${HOST}:${PORT} (maxConnections=${MAX_CONNECTIONS}, maxPayload=${MAX_PAYLOAD_BYTES})`);
+  console.log(
+    `[relay] listening on ${HOST}:${PORT} (maxConnections=${MAX_CONNECTIONS}, maxPayload=${MAX_PAYLOAD_BYTES}, trafficLog=${TRAFFIC_LOG_PATH || 'disabled'})`
+  );
 });
 
 function shutdown() {
   clearInterval(pingTimer);
   clearInterval(statsTimer);
   for (const ws of wss.clients) {
+    cleanupClient(ws);
     try { ws.close(1001, 'server shutting down'); } catch (_) {}
   }
   httpServer.close(() => process.exit(0));

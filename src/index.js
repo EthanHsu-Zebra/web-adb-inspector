@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.32.0';
+const APP_VERSION = '1.33.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -11,7 +11,18 @@ import {
   AdbDefaultInterfaceFilter,
 } from '@yume-chan/adb-daemon-webusb';
 import AdbWebCredentialStore from '@yume-chan/adb-credential-web';
-import { TextDecoderStream, ConcatStringStream, ConcatBufferStream } from '@yume-chan/stream-extra';
+import { TextDecoderStream, ConcatStringStream, ConcatBufferStream, ReadableStream, WritableStream } from '@yume-chan/stream-extra';
+import { AdbScrcpyClient, AdbScrcpyOptionsLatest } from '@yume-chan/adb-scrcpy';
+import {
+  DefaultServerPath,
+  ScrcpyVideoCodecId,
+  ScrcpyPointerId,
+  AndroidMotionEventAction,
+  AndroidMotionEventButton,
+  AndroidKeyEventAction,
+  AndroidKeyEventMeta,
+} from '@yume-chan/scrcpy';
+import { WebCodecsVideoDecoder, BitmapVideoFrameRenderer } from '@yume-chan/scrcpy-decoder-webcodecs';
 
 // --- Global State ---
 const credentialStore = new AdbWebCredentialStore('web-adb-inspector');
@@ -966,15 +977,19 @@ function uint8ToBase64(bytes) {
 async function captureScaledFrame(adb, maxWidth, jpegQuality) {
   const png = await adbScreencap(adb, 8000);
   const bitmap = await createImageBitmap(new Blob([png], { type: 'image/png' }));
-  const scale = Math.min(1, maxWidth / bitmap.width);
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
-  const canvas = new OffscreenCanvas(w, h);
-  const ctx2d = canvas.getContext('2d');
-  ctx2d.drawImage(bitmap, 0, 0, w, h);
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
-  const buf = new Uint8Array(await blob.arrayBuffer());
-  return { jpegBase64: uint8ToBase64(buf), realWidth: bitmap.width, realHeight: bitmap.height };
+  try {
+    const scale = Math.min(1, maxWidth / bitmap.width);
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.drawImage(bitmap, 0, 0, w, h);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    return { jpegBase64: uint8ToBase64(buf), realWidth: bitmap.width, realHeight: bitmap.height };
+  } finally {
+    try { bitmap.close(); } catch (_) {}
+  }
 }
 
 // --- Shell: persistent-feeling `cd` across one-shot commands ---
@@ -1703,7 +1718,7 @@ function makeRemoteActions(roomId, password, label) {
 
   const actions = {};
   for (const name of ['hello', 'devicePush', 'cmdRequest', 'cmdResponse', 'pathComplete', 'pathCompleteResult', 'tabDataPush', 'bye',
-    'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'inputEvent', 'orientationStatus',
+    'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
     'viewerHeartbeat']) actions[name] = wrap(name);
@@ -2036,19 +2051,29 @@ function handlePeerLeaveHost(peerId) {
 //   queuing a duplicate.
 function handleControlRequest(data, peerId) {
   if (!remoteSession || remoteSession.role !== 'host') return;
-  const { requestId, serial } = data || {};
+  const { requestId, serial, supportsWebCodecs } = data || {};
   if (!requestId || !serial) return;
-  debugLogPush(`remote (host): controlRequest from peerId=${peerId} serial=${serial}`, 'evt');
+  debugLogPush(`remote (host): controlRequest from peerId=${peerId} serial=${serial} webCodecs=${!!supportsWebCodecs}`, 'evt');
   const existing = remoteSession.controlBySerial.get(serial);
   if (existing) {
     if (existing.peerId === peerId) {
-      try { remoteSession.actions.controlResponse.send({ requestId, granted: true, serial, grantId: existing.grantId }, { target: peerId }); } catch (_) {}
+      try { remoteSession.actions.controlResponse.send({ requestId, granted: true, serial, grantId: existing.grantId, scrcpy: !!existing.useScrcpy }, { target: peerId }); } catch (_) {}
+      // If scrcpy is active and the viewer missed the initial config packet, trigger a fresh keyframe
+      if (existing.scrcpy?.controller) {
+        existing.scrcpy.controller.resetVideo().catch(() => {});
+      }
     } else {
       try { remoteSession.actions.controlResponse.send({ requestId, granted: false, serial, reason: 'Another viewer is already controlling this device' }, { target: peerId }); } catch (_) {}
     }
     return;
   }
-  if (remoteSession.controlRequestQueue.some((r) => r.serial === serial)) {
+  const queued = remoteSession.controlRequestQueue.find((r) => r.serial === serial);
+  if (queued) {
+    // Same viewer retrying while host hasn't clicked Grant/Deny yet — silently ignore so we don't auto-deny our own retry
+    if (queued.peerId === peerId) {
+      queued.requestId = requestId;
+      return;
+    }
     try { remoteSession.actions.controlResponse.send({ requestId, granted: false, serial, reason: 'A control request for this device is already pending host review' }, { target: peerId }); } catch (_) {}
     return;
   }
@@ -2057,7 +2082,7 @@ function handleControlRequest(data, peerId) {
     return;
   }
   const wasEmpty = remoteSession.controlRequestQueue.length === 0;
-  remoteSession.controlRequestQueue.push({ peerId, serial, requestId });
+  remoteSession.controlRequestQueue.push({ peerId, serial, requestId, supportsWebCodecs: supportsWebCodecs !== false });
   if (wasEmpty) showControlRequestPrompt();
 }
 
@@ -2101,16 +2126,31 @@ function grantControlRequest() {
   const next = remoteSession.controlRequestQueue.shift();
   hideControlRequestPrompt();
   if (next) {
-    const { peerId, serial, requestId } = next;
+    const { peerId, serial, requestId, supportsWebCodecs } = next;
     if (!connectedDevices.has(serial)) {
       try { remoteSession.actions.controlResponse.send({ requestId, granted: false, serial, reason: 'Device not connected' }, { target: peerId }); } catch (_) {}
     } else {
       const grantId = crypto.randomUUID();
-      remoteSession.controlBySerial.set(serial, { peerId, grantId, seq: -1, lastInputSeq: -1 });
-      try { remoteSession.actions.controlResponse.send({ requestId, granted: true, serial, grantId }, { target: peerId }); } catch (_) {}
+      const wantScrcpy = supportsWebCodecs !== false;
+      remoteSession.controlBySerial.set(serial, {
+        peerId, grantId, seq: -1, lastInputSeq: -1,
+        useScrcpy: wantScrcpy, scrcpy: null, scrcpyVideoWidth: 0, scrcpyVideoHeight: 0,
+      });
+      const resp = { requestId, granted: true, serial, grantId, scrcpy: wantScrcpy };
+      try { remoteSession.actions.controlResponse.send(resp, { target: peerId }); } catch (_) {}
+      // Belt-and-suspenders re-send in case viewer's WS briefly reconnected mid-approval
+      setTimeout(() => {
+        if (remoteSession?.controlBySerial?.get(serial)?.grantId === grantId) {
+          try { remoteSession.actions.controlResponse.send(resp, { target: peerId }); } catch (_) {}
+        }
+      }, 1200);
       showControlActiveBanner();
-      debugLogPush(`remote (host): granted control of ${serial} to peerId=${peerId}`, 'ok');
-      startScreencapLoop(peerId, serial, grantId);
+      debugLogPush(`remote (host): granted control of ${serial} to peerId=${peerId} (scrcpy=${wantScrcpy})`, 'ok');
+      if (wantScrcpy) {
+        startScrcpySession(peerId, serial, grantId);
+      } else {
+        startScreencapLoop(peerId, serial, grantId);
+      }
       const info = connectedDevices.get(serial);
       if (info) queryOrientation(info.adb).then((status) => sendOrientationStatus(peerId, serial, grantId, status));
     }
@@ -2134,6 +2174,8 @@ function stopControlSession(serial, reason) {
   if (!remoteSession || remoteSession.role !== 'host') return;
   const entry = remoteSession.controlBySerial.get(serial);
   if (!entry) return;
+  try { entry.scrcpy?.close()?.catch?.(() => {}); } catch (_) {}
+  entry.scrcpy = null;
   try { remoteSession.actions.controlRevoked.send({ serial, grantId: entry.grantId, reason: reason || 'Stopped by host' }, { target: entry.peerId }); } catch (_) {}
   remoteSession.controlBySerial.delete(serial);
   showControlActiveBanner();
@@ -2145,6 +2187,8 @@ function handleControlRelease(data, peerId) {
   const { serial, grantId } = data || {};
   const entry = remoteSession.controlBySerial.get(serial);
   if (!entry || entry.peerId !== peerId || entry.grantId !== grantId) return;
+  try { entry.scrcpy?.close()?.catch?.(() => {}); } catch (_) {}
+  entry.scrcpy = null;
   // Viewer already knows it released control — no need to echo controlRevoked back.
   remoteSession.controlBySerial.delete(serial);
   showControlActiveBanner();
@@ -2178,6 +2222,123 @@ function showControlActiveBanner() {
 function hideControlActiveBanner() {
   const el = document.getElementById('control-active-banner');
   if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
+}
+
+let scrcpyServerBytesCache = null;
+async function loadScrcpyServerBytes() {
+  if (scrcpyServerBytesCache) return scrcpyServerBytesCache;
+  const res = await fetch('scrcpy-server');
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching scrcpy-server`);
+  scrcpyServerBytesCache = new Uint8Array(await res.arrayBuffer());
+  return scrcpyServerBytesCache;
+}
+
+// Primary remote-control video + input transport: pushes scrcpy-server.jar to the
+// Android device and streams hardware-encoded H.264 packets continuously over the Pi
+// WSS relay (no setTimeout polling loop, ~30fps, ~10ms input latency). Falls back
+// automatically to startScreencapLoop() if scrcpy fails to start on a given device.
+async function startScrcpySession(peerId, serial, grantId) {
+  const info = connectedDevices.get(serial);
+  const entry = remoteSession?.controlBySerial?.get(serial);
+  if (!info || !entry || entry.grantId !== grantId) return;
+
+  let client = null;
+  try {
+    const serverBytes = await loadScrcpyServerBytes();
+    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) return;
+
+    await AdbScrcpyClient.pushServer(
+      info.adb,
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(serverBytes);
+          controller.close();
+        },
+      }),
+      DefaultServerPath
+    );
+    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) return;
+
+    const options = new AdbScrcpyOptionsLatest({
+      audio: false,
+      video: true,
+      control: true,
+      videoCodec: 'h264',
+      maxSize: 720,
+      maxFps: 30,
+      videoBitRate: 1_500_000,
+      tunnelForward: true,
+      stayAwake: true,
+      cleanup: true,
+    });
+
+    client = await AdbScrcpyClient.start(info.adb, DefaultServerPath, options);
+    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) {
+      await client.close().catch(() => {});
+      return;
+    }
+
+    entry.scrcpy = client;
+    entry.useScrcpy = true;
+
+    // Drain server stdout so it never backpressures the socket
+    client.output.pipeTo(new WritableStream({
+      write(line) { debugLogPush(`[scrcpy:${serial}] ${line}`, 'evt'); },
+    })).catch(() => {});
+
+    const videoStream = await client.videoStream;
+    entry.scrcpyVideoWidth = videoStream.width || 0;
+    entry.scrcpyVideoHeight = videoStream.height || 0;
+    videoStream.sizeChanged(({ width, height }) => {
+      entry.scrcpyVideoWidth = width;
+      entry.scrcpyVideoHeight = height;
+    });
+
+    debugLogPush(`remote (host): scrcpy H.264 stream started for ${serial} (${entry.scrcpyVideoWidth}x${entry.scrcpyVideoHeight})`, 'ok');
+
+    const reader = videoStream.stream.getReader();
+    while (true) {
+      const { done, value: packet } = await reader.read();
+      if (done) break;
+      const cur = remoteSession?.controlBySerial?.get(serial);
+      if (!cur || cur.grantId !== grantId) break;
+      cur.seq++;
+      const w = videoStream.width || cur.scrcpyVideoWidth || 0;
+      const h = videoStream.height || cur.scrcpyVideoHeight || 0;
+      remoteSession.actions.scrcpyVideo.send({
+        serial,
+        grantId,
+        seq: cur.seq,
+        type: packet.type,
+        keyframe: !!packet.keyframe,
+        pts: packet.pts != null ? packet.pts.toString() : undefined,
+        data: uint8ToBase64(packet.data),
+        w,
+        h,
+      }, { target: peerId });
+    }
+    try { reader.releaseLock(); } catch (_) {}
+  } catch (err) {
+    debugLogPush(`remote (host): scrcpy failed for ${serial}: ${err && err.message || err} — falling back to screencap`, 'warn');
+    if (client) { try { await client.close(); } catch (_) {} }
+    const cur = remoteSession?.controlBySerial?.get(serial);
+    if (cur && cur.grantId === grantId) {
+      cur.scrcpy = null;
+      cur.useScrcpy = false;
+      startScreencapLoop(peerId, serial, grantId);
+    }
+    return;
+  }
+
+  // Cleanly close if stream ended while still active
+  if (client) { try { await client.close(); } catch (_) {} }
+  const cur = remoteSession?.controlBySerial?.get(serial);
+  if (cur && cur.grantId === grantId) {
+    cur.scrcpy = null;
+    cur.useScrcpy = false;
+    debugLogPush(`remote (host): scrcpy stream ended for ${serial} — falling back to screencap`, 'warn');
+    startScreencapLoop(peerId, serial, grantId);
+  }
 }
 
 // Recursive setTimeout (not setInterval) so a slow capture never overlaps the next one.
@@ -2294,6 +2455,72 @@ async function handleInputEvent(data, peerId) {
       debugLogPush(`remote (host): orientation command failed: ${err && err.message || err}`, 'warn');
     }
     return;
+  }
+
+  // Fast path: when scrcpy is active, inject touch/key/text directly into Android's
+  // InputManager via scrcpy's persistent control socket (~10ms vs ~300ms adb shell input).
+  const controller = entry.scrcpy?.controller;
+  const vw = entry.scrcpyVideoWidth;
+  const vh = entry.scrcpyVideoHeight;
+  if (controller && vw > 0 && vh > 0) {
+    try {
+      const clampX = (x) => Math.max(0, Math.min(vw - 1, toSafeInt(x)));
+      const clampY = (y) => Math.max(0, Math.min(vh - 1, toSafeInt(y)));
+      if (data.type === 'tap') {
+        const x = clampX(data.x), y = clampY(data.y);
+        await controller.injectTouch({
+          action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
+          pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
+          pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
+        });
+        await controller.injectTouch({
+          action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
+          pointerX: x, pointerY: y, videoWidth: vw, videoHeight: vh,
+          pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
+        });
+        return;
+      }
+      if (data.type === 'swipe') {
+        const x1 = clampX(data.x1), y1 = clampY(data.y1);
+        const x2 = clampX(data.x2), y2 = clampY(data.y2);
+        const dur = Math.min(Math.max(toSafeInt(data.durationMs), 40), 2000);
+        const steps = Math.max(4, Math.min(16, Math.round(dur / 20)));
+        const stepDelay = Math.max(8, Math.round(dur / steps));
+        await controller.injectTouch({
+          action: AndroidMotionEventAction.Down, pointerId: ScrcpyPointerId.Finger,
+          pointerX: x1, pointerY: y1, videoWidth: vw, videoHeight: vh,
+          pressure: 1, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.Primary,
+        });
+        for (let i = 1; i <= steps; i++) {
+          await new Promise((r) => setTimeout(r, stepDelay));
+          const t = i / steps;
+          await controller.injectTouch({
+            action: AndroidMotionEventAction.Move, pointerId: ScrcpyPointerId.Finger,
+            pointerX: Math.round(x1 + (x2 - x1) * t), pointerY: Math.round(y1 + (y2 - y1) * t),
+            videoWidth: vw, videoHeight: vh,
+            pressure: 1, actionButton: AndroidMotionEventButton.None, buttons: AndroidMotionEventButton.Primary,
+          });
+        }
+        await controller.injectTouch({
+          action: AndroidMotionEventAction.Up, pointerId: ScrcpyPointerId.Finger,
+          pointerX: x2, pointerY: y2, videoWidth: vw, videoHeight: vh,
+          pressure: 0, actionButton: AndroidMotionEventButton.Primary, buttons: AndroidMotionEventButton.None,
+        });
+        return;
+      }
+      if (data.type === 'key') {
+        const keyCode = toSafeInt(data.code);
+        await controller.injectKeyCode({ action: AndroidKeyEventAction.Down, keyCode, repeat: 0, metaState: AndroidKeyEventMeta.None });
+        await controller.injectKeyCode({ action: AndroidKeyEventAction.Up, keyCode, repeat: 0, metaState: AndroidKeyEventMeta.None });
+        return;
+      }
+      if (data.type === 'text') {
+        await controller.injectText(String(data.text || ''));
+        return;
+      }
+    } catch (err) {
+      debugLogPush(`remote (host): scrcpy input failed, falling back to adb input: ${err && err.message || err}`, 'warn');
+    }
   }
 
   let cmd;
@@ -3207,6 +3434,10 @@ function joinAsViewer(roomId, password) {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
     handleScreenFrame(data);
   };
+  actions.scrcpyVideo.onMessage = (data, ctx) => {
+    if (ctx.peerId !== remoteSession.hostPeerId) return;
+    handleScrcpyVideo(data);
+  };
   actions.controlRevoked.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
     handleControlRevoked(data);
@@ -3374,24 +3605,67 @@ function updateViewerDeviceHeader() {
 //   but a control session for a NON-selected device keeps running in the background
 //   (frames keep arriving and get cached via lastJpeg) — switching back to that device
 //   shows it immediately rather than waiting for the next poll.
+function clearPendingControlRequest(serial) {
+  const pending = remoteSession?.pendingControlRequests?.[serial];
+  if (pending) {
+    if (pending.timer) clearInterval(pending.timer);
+    delete remoteSession.pendingControlRequests[serial];
+  }
+}
+
+function disposeViewerDecoder(entry) {
+  if (!entry) return;
+  try { entry.decoderWriter?.releaseLock?.(); } catch (_) {}
+  try { entry.decoder?.dispose?.(); } catch (_) {}
+  entry.decoder = null;
+  entry.decoderWriter = null;
+}
+
 function requestControl() {
   if (!remoteSession || remoteSession.role !== 'viewer' || !remoteSession.hostPeerId || !remoteSession.mirror.activeSerial) return;
   const serial = remoteSession.mirror.activeSerial;
+  if (!remoteSession.pendingControlRequests) remoteSession.pendingControlRequests = {};
+  clearPendingControlRequest(serial);
+
   const requestId = crypto.randomUUID();
+  const supportsWebCodecs = WebCodecsVideoDecoder.isSupported;
   setControlStatus('Waiting for host approval...');
   const btn = document.getElementById('btn-request-control');
   if (btn) btn.disabled = true;
-  try {
-    remoteSession.actions.controlRequest.send({ requestId, serial }, { target: remoteSession.hostPeerId });
-  } catch (_) {
-    setControlStatus('Failed to send request');
-    if (btn) btn.disabled = false;
-  }
+
+  const sendReq = () => {
+    if (!remoteSession || remoteSession.role !== 'viewer' || !remoteSession.hostPeerId) return;
+    try {
+      remoteSession.actions.controlRequest.send({ requestId, serial, supportsWebCodecs }, { target: remoteSession.hostPeerId });
+    } catch (_) {}
+  };
+
+  sendReq();
+  // Retry every 3s (up to 45s) so a transient WS reconnect never leaves the viewer stuck waiting forever
+  let attempts = 1;
+  const timer = setInterval(() => {
+    if (!remoteSession || remoteSession.controlBySerial[serial]?.active) {
+      clearPendingControlRequest(serial);
+      return;
+    }
+    if (++attempts > 15) {
+      clearPendingControlRequest(serial);
+      if (serial === remoteSession.mirror.activeSerial) {
+        setControlStatus('Approval request timed out — click Request Control to try again');
+        const b = document.getElementById('btn-request-control');
+        if (b) b.disabled = false;
+      }
+      return;
+    }
+    sendReq();
+  }, 3000);
+  remoteSession.pendingControlRequests[serial] = { requestId, timer };
 }
 
 function handleControlResponse(data) {
   if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
   const { serial } = data;
+  clearPendingControlRequest(serial);
   if (!data.granted) {
     if (serial === remoteSession.mirror.activeSerial) {
       setControlStatus(data.reason ? ('Not granted: ' + data.reason) : 'Control request denied');
@@ -3400,9 +3674,14 @@ function handleControlResponse(data) {
     }
     return;
   }
+  const prev = remoteSession.controlBySerial[serial];
+  if (prev && prev.active && prev.grantId === data.grantId) return; // duplicate belt-and-suspenders grant
+  disposeViewerDecoder(prev);
   remoteSession.controlBySerial[serial] = {
     active: true, grantId: data.grantId, lastAppliedSeq: -1, inputSeq: 0,
     lastFrameW: 0, lastFrameH: 0, lastJpeg: null, orientation: null,
+    useScrcpy: !!data.scrcpy && WebCodecsVideoDecoder.isSupported,
+    decoder: null, decoderWriter: null,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
 }
@@ -3417,17 +3696,67 @@ function handleScreenFrame(data) {
   entry.lastFrameW = data.w;
   entry.lastFrameH = data.h;
   entry.lastJpeg = data.jpeg;
+  entry.useScrcpy = false;
   if (serial === remoteSession.mirror.activeSerial) {
     const img = document.getElementById('control-screen-img');
+    const canvas = document.getElementById('control-screen-canvas');
+    canvas?.classList.add('hidden');
+    img?.classList.remove('hidden');
     if (img) img.src = 'data:image/jpeg;base64,' + data.jpeg;
   }
+}
+
+function handleScrcpyVideo(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
+  const { serial } = data;
+  const entry = remoteSession.controlBySerial[serial];
+  if (!entry || !entry.active || data.grantId !== entry.grantId) return;
+  if (typeof data.seq !== 'number' || data.seq <= entry.lastAppliedSeq) return;
+  entry.lastAppliedSeq = data.seq;
+  if (data.w) entry.lastFrameW = data.w;
+  if (data.h) entry.lastFrameH = data.h;
+  entry.useScrcpy = true;
+
+  if (!entry.decoder) {
+    const canvas = document.getElementById('control-screen-canvas');
+    if (!canvas || !WebCodecsVideoDecoder.isSupported) return;
+    try {
+      const renderer = new BitmapVideoFrameRenderer(canvas);
+      entry.decoder = new WebCodecsVideoDecoder({ codec: ScrcpyVideoCodecId.H264, renderer });
+      entry.decoder.sizeChanged(({ width, height }) => {
+        if (width) entry.lastFrameW = width;
+        if (height) entry.lastFrameH = height;
+      });
+      entry.decoderWriter = entry.decoder.writable.getWriter();
+    } catch (err) {
+      debugLogPush(`remote (viewer): WebCodecs decoder init failed: ${err && err.message || err}`, 'err');
+      return;
+    }
+  }
+
+  if (serial === remoteSession.mirror.activeSerial) {
+    const img = document.getElementById('control-screen-img');
+    const canvas = document.getElementById('control-screen-canvas');
+    img?.classList.add('hidden');
+    canvas?.classList.remove('hidden');
+  }
+
+  try {
+    const bytes = base64ToUint8(data.data);
+    const packet = data.type === 'configuration'
+      ? { type: 'configuration', data: bytes }
+      : { type: 'data', keyframe: !!data.keyframe, pts: data.pts != null ? BigInt(data.pts) : undefined, data: bytes };
+    entry.decoderWriter.write(packet).catch(() => {});
+  } catch (_) {}
 }
 
 function handleControlRevoked(data) {
   if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
   const { serial } = data;
+  clearPendingControlRequest(serial);
   const entry = remoteSession.controlBySerial[serial];
   if (!entry || data.grantId !== entry.grantId) return;
+  disposeViewerDecoder(entry);
   delete remoteSession.controlBySerial[serial];
   if (serial === remoteSession.mirror.activeSerial) {
     setControlStatus('Control ended' + (data.reason ? ': ' + data.reason : ''));
@@ -3438,9 +3767,11 @@ function handleControlRevoked(data) {
 function releaseControl() {
   if (!remoteSession || remoteSession.role !== 'viewer') return;
   const serial = remoteSession.mirror.activeSerial;
+  clearPendingControlRequest(serial);
   const entry = serial && remoteSession.controlBySerial[serial];
   if (!entry || !entry.active) return;
   try { remoteSession.actions.controlRelease.send({ serial, grantId: entry.grantId }, { target: remoteSession.hostPeerId }); } catch (_) {}
+  disposeViewerDecoder(entry);
   delete remoteSession.controlBySerial[serial];
   setControlStatus('Control released');
   renderControlTab();
@@ -3465,14 +3796,22 @@ function renderControlTab() {
   const screenWrap = document.getElementById('control-screen-wrap');
   const sidePanel = document.getElementById('control-side-panel');
   const img = document.getElementById('control-screen-img');
+  const canvas = document.getElementById('control-screen-canvas');
   resetApkProgressUI();
   if (entry && entry.active) {
-    setControlStatus('In control of ' + serial);
+    setControlStatus('In control of ' + serial + (entry.useScrcpy ? ' (scrcpy)' : ''));
     reqBtn?.classList.add('hidden');
     relBtn?.classList.remove('hidden');
     screenWrap?.classList.remove('hidden');
     sidePanel?.classList.remove('hidden');
-    if (img) img.src = entry.lastJpeg ? ('data:image/jpeg;base64,' + entry.lastJpeg) : '';
+    if (entry.useScrcpy) {
+      img?.classList.add('hidden');
+      canvas?.classList.remove('hidden');
+    } else {
+      canvas?.classList.add('hidden');
+      img?.classList.remove('hidden');
+      if (img) img.src = entry.lastJpeg ? ('data:image/jpeg;base64,' + entry.lastJpeg) : '';
+    }
     setOrientationBadge(entry.orientation);
   } else {
     setControlStatus(serial ? 'Not in control' : 'Select a device to request control');
@@ -3480,6 +3819,8 @@ function renderControlTab() {
     relBtn?.classList.add('hidden');
     screenWrap?.classList.add('hidden');
     sidePanel?.classList.add('hidden');
+    canvas?.classList.add('hidden');
+    img?.classList.remove('hidden');
     if (img) img.src = '';
   }
 }
@@ -3700,22 +4041,21 @@ function handleLongScreenshotResult(data) {
 // device's state at setup time, so it stays correct across device switches with zero
 // re-wiring needed.
 let controlPointerState = null;
-function setupControlScreenInput() {
-  const img = document.getElementById('control-screen-img');
-  if (!img || img._controlWired) return;
-  img._controlWired = true;
-  img.addEventListener('pointerdown', (e) => {
+function wireControlPointerTarget(el) {
+  if (!el || el._controlWired) return;
+  el._controlWired = true;
+  el.addEventListener('pointerdown', (e) => {
     if (!getActiveControlEntry()) return;
     e.preventDefault();
     controlPointerState = { startX: e.clientX, startY: e.clientY, startTime: Date.now() };
   });
-  img.addEventListener('pointerup', (e) => {
+  el.addEventListener('pointerup', (e) => {
     const entry = getActiveControlEntry();
     if (!entry || !controlPointerState) return;
     e.preventDefault();
     const { startX, startY, startTime } = controlPointerState;
     controlPointerState = null;
-    const rect = img.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
     const w = entry.lastFrameW || rect.width;
     const h = entry.lastFrameH || rect.height;
     const toDeviceX = (clientX) => Math.round(((clientX - rect.left) / rect.width) * w);
@@ -3733,8 +4073,12 @@ function setupControlScreenInput() {
       });
     }
   });
-  img.addEventListener('pointercancel', () => { controlPointerState = null; });
-  img.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('pointercancel', () => { controlPointerState = null; });
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+function setupControlScreenInput() {
+  wireControlPointerTarget(document.getElementById('control-screen-img'));
+  wireControlPointerTarget(document.getElementById('control-screen-canvas'));
 }
 
 // Both places that reassign remoteSession.mirror.activeSerial (the button click below,

@@ -655,14 +655,20 @@
    below it. Wraps to a single column on narrow viewports. */
 .control-body { display: flex; gap: 1.25rem; align-items: flex-start; margin-top: 0.5rem; flex-wrap: wrap; }
 .control-screen-wrap { display: inline-block; max-width: 55%; }
-.control-screen-wrap img {
+.control-screen-wrap img,
+.control-screen-wrap canvas {
   max-width: 100%;
   max-height: 75vh;
   cursor: crosshair;
   user-select: none;
+  touch-action: none;
   border: 1px solid var(--border);
   border-radius: 6px;
   display: block;
+}
+.control-screen-wrap img.hidden,
+.control-screen-wrap canvas.hidden {
+  display: none;
 }
 .control-side-panel { display: flex; flex-direction: column; gap: 0.65rem; flex: 1; min-width: 240px; }
 .control-side-panel .quick-btns { margin-bottom: 0; }
@@ -908,7 +914,7 @@
       <div id="tab-control" class="tab-content">
         <div class="panel">
           <div class="panel-header">
-            <h3>Remote Control <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(screen mirroring + touch, ~2-6fps — not a video stream)</span></h3>
+            <h3>Remote Control <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(scrcpy H.264 stream + touch, auto-fallback to screencap)</span></h3>
             <div class="panel-actions">
               <span id="control-status" class="badge">Not in control</span>
               <button id="btn-request-control" class="btn btn-sm" onclick="requestControl()">Request Control</button>
@@ -918,6 +924,7 @@
           <div class="control-body">
             <div id="control-screen-wrap" class="control-screen-wrap hidden">
               <img id="control-screen-img" draggable="false" alt="Device screen">
+              <canvas id="control-screen-canvas" class="hidden"></canvas>
             </div>
             <div id="control-side-panel" class="control-side-panel hidden">
               <div id="control-hw-buttons" class="quick-btns">
@@ -972,6 +979,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026120901"></script>
+<script type="module" src="bundle.js?v=2026120902"></script>
 </body>
 </html>
