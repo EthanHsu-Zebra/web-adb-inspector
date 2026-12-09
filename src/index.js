@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.39.2';
+const APP_VERSION = '1.39.3';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1086,22 +1086,8 @@ function renderDeviceList() {
       list.appendChild(card);
     }
   }
-  // Render available (Ready to Connect WebUSB) devices, hiding any physical device
-  // already connected via WebUSB or ADB Bridge (case-insensitive match on key, USB serial, ADB serial, or ro.serialno).
-  const connectedSerials = new Set();
-  const addNorm = (s) => { if (s && typeof s === 'string') connectedSerials.add(s.trim().toLowerCase()); };
-  for (const [cKey, cInfo] of connectedDevices) {
-    addNorm(cKey);
-    addNorm(cInfo._hwSerial);
-    addNorm(cInfo._adbSerial);
-    addNorm(cInfo._usbId?.serial);
-  }
-  const visibleAvailable = [];
-  for (const [serial, info] of availableDevices) {
-    const usbSer = info._usbId && info._usbId.serial ? info._usbId.serial.trim().toLowerCase() : '';
-    if (connectedSerials.has(serial.trim().toLowerCase()) || (usbSer && connectedSerials.has(usbSer))) continue;
-    visibleAvailable.push([serial, info]);
-  }
+  // Render available (Ready to Connect WebUSB) devices, hiding duplicates already connected
+  const visibleAvailable = getVisibleAvailableDevices();
   if (visibleAvailable.length === 0) {
     availSection.classList.add('hidden');
   } else {
@@ -1966,13 +1952,33 @@ async function stopShareSession() {
   setStatus('Remote session ended', 'warn');
 }
 
+// Returns availableDevices filtered to exclude any physical device already connected
+// (via WebUSB or ADB Bridge, matched case-insensitively across key, USB serial, ADB serial, or ro.serialno).
+function getVisibleAvailableDevices() {
+  const connectedSerials = new Set();
+  const addNorm = (s) => { if (s && typeof s === 'string') connectedSerials.add(s.trim().toLowerCase()); };
+  for (const [cKey, cInfo] of connectedDevices) {
+    addNorm(cKey);
+    addNorm(cInfo._hwSerial);
+    addNorm(cInfo._adbSerial);
+    addNorm(cInfo._usbId?.serial);
+  }
+  const visible = [];
+  for (const [serial, info] of availableDevices) {
+    const usbSer = info._usbId && info._usbId.serial ? info._usbId.serial.trim().toLowerCase() : '';
+    if (connectedSerials.has(serial.trim().toLowerCase()) || (usbSer && connectedSerials.has(usbSer))) continue;
+    visible.push([serial, info]);
+  }
+  return visible;
+}
+
 function buildDeviceSnapshot() {
   const conn = [];
   for (const [serial, info] of connectedDevices) {
     conn.push({ serial, displayName: info._displayName || serial, nickname: deviceNicknames[serial] || '' });
   }
   const avail = [];
-  for (const [serial, info] of availableDevices) {
+  for (const [serial, info] of getVisibleAvailableDevices()) {
     avail.push({ serial, displayName: info._displayName || serial, nickname: deviceNicknames[serial] || '' });
   }
   return { activeSerial, connected: conn, available: avail };
