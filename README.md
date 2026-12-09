@@ -25,7 +25,7 @@ Browser-based Android device inspector using WebUSB. Connect your Android device
 
 - Browser with WebUSB support (Chrome, Edge, Chromium-based)
 - Android device with USB debugging enabled
-- ADB not running on the host (WebUSB needs exclusive device access)
+- ADB not running on the host for pure WebUSB (`+ Connect Device`) — **or** keep `adb` / `tcpip 5555` / emulators running using the optional local [ADB Bridge (`adb-bridge/README.md`)](adb-bridge/README.md) (`+ ADB Bridge`)
 
 ## Build
 

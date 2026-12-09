@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.39.3';
+const APP_VERSION = '1.39.4';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -6016,12 +6016,17 @@ function showAdbBridgeHelpModal(errMsg) {
 
   const box = document.createElement('div');
   box.className = 'modal-box';
-  box.style.minWidth = '360px';
-  box.style.maxWidth = '520px';
+  box.style.minWidth = '380px';
+  box.style.maxWidth = '560px';
   box.innerHTML =
-    '<h3 style="margin:0 0 10px;font-size:18px;">Local ADB Bridge Not Running</h3>' +
-    '<p style="font-size:13px;color:var(--muted);margin-bottom:10px;">To connect all devices from your local <code>adb</code> server (USB, <code>adb tcpip 5555</code> Wi-Fi, and emulators) without running <code>adb kill-server</code>, start the lightweight localhost bridge on this PC:</p>' +
-    '<pre style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;overflow-x:auto;margin:0 0 10px;">cd adb-bridge &amp;&amp; npm install &amp;&amp; npm start</pre>' +
+    '<h3 style="margin:0 0 10px;font-size:18px;">Enable Local ADB Bridge</h3>' +
+    '<p style="font-size:13px;color:var(--muted);margin-bottom:10px;">Browsers cannot connect directly to your local <code>adb</code> server (<code>127.0.0.1:5037</code>). To use USB, <code>adb tcpip 5555</code> Wi-Fi, and emulators <strong>without</strong> running <code>adb kill-server</code>, run the lightweight localhost bridge on this PC:</p>' +
+    '<ol style="font-size:12px;color:var(--text);padding-left:18px;margin:0 0 10px;line-height:1.6;">' +
+    '<li>Install <strong>Node.js 18+ LTS</strong> from <a href="https://nodejs.org/" target="_blank" rel="noopener" style="color:var(--accent);">nodejs.org</a> (one-time).</li>' +
+    '<li>Make sure <code>adb devices</code> lists your device as <code>device</code>.</li>' +
+    '<li>Run in Terminal / PowerShell:<pre style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:11.5px;overflow-x:auto;margin:6px 0;">git clone https://github.com/Ethanhsu/web-adb-inspector.git\ncd web-adb-inspector/adb-bridge\nnpm install &amp;&amp; npm start</pre></li>' +
+    '</ol>' +
+    '<p style="font-size:12px;color:var(--muted);margin:0 0 10px;">Don\'t want to install Node.js? Run <code>adb kill-server</code> and use <strong>+ Connect Device</strong> (pure WebUSB) instead. <a href="https://github.com/Ethanhsu/web-adb-inspector/blob/master/adb-bridge/README.md" target="_blank" rel="noopener" style="color:var(--accent);">Full guide &amp; Windows auto-start &rarr;</a></p>' +
     (errMsg ? ('<div style="font-size:12px;color:var(--yellow);margin-bottom:12px;">' + esc(errMsg) + '</div>') : '') +
     '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
     '<button class="btn btn-sm" id="adb-bridge-close-btn">Close</button>' +
