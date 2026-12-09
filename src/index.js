@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.39.1';
+const APP_VERSION = '1.39.2';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1087,17 +1087,19 @@ function renderDeviceList() {
     }
   }
   // Render available (Ready to Connect WebUSB) devices, hiding any physical device
-  // already connected via WebUSB or ADB Bridge (matched by key, USB serial, or ro.serialno).
+  // already connected via WebUSB or ADB Bridge (case-insensitive match on key, USB serial, ADB serial, or ro.serialno).
   const connectedSerials = new Set();
+  const addNorm = (s) => { if (s && typeof s === 'string') connectedSerials.add(s.trim().toLowerCase()); };
   for (const [cKey, cInfo] of connectedDevices) {
-    connectedSerials.add(cKey);
-    if (cInfo._hwSerial) connectedSerials.add(cInfo._hwSerial);
-    if (cInfo._usbId?.serial) connectedSerials.add(cInfo._usbId.serial);
+    addNorm(cKey);
+    addNorm(cInfo._hwSerial);
+    addNorm(cInfo._adbSerial);
+    addNorm(cInfo._usbId?.serial);
   }
   const visibleAvailable = [];
   for (const [serial, info] of availableDevices) {
-    const usbSer = info._usbId && info._usbId.serial ? info._usbId.serial : '';
-    if (connectedSerials.has(serial) || (usbSer && connectedSerials.has(usbSer))) continue;
+    const usbSer = info._usbId && info._usbId.serial ? info._usbId.serial.trim().toLowerCase() : '';
+    if (connectedSerials.has(serial.trim().toLowerCase()) || (usbSer && connectedSerials.has(usbSer))) continue;
     visibleAvailable.push([serial, info]);
   }
   if (visibleAvailable.length === 0) {
@@ -6077,6 +6079,7 @@ async function attachSingleBridgeDevice(serverClient, dev) {
     _displayName: `${displayName} [${tag}]`,
     _manufacturer: manufacturer,
     _hwSerial: hwSerial || (dev.serial.includes(':') ? '' : dev.serial),
+    _adbSerial: dev.serial,
     _usbId: null,
     _viaBridge: true,
     _transportId: dev.transportId,
