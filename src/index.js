@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.34.0';
+const APP_VERSION = '1.35.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -2051,9 +2051,10 @@ function handlePeerLeaveHost(peerId) {
 //   queuing a duplicate.
 function handleControlRequest(data, peerId) {
   if (!remoteSession || remoteSession.role !== 'host') return;
-  const { requestId, serial, supportsWebCodecs } = data || {};
+  const { requestId, serial, supportsWebCodecs, quality } = data || {};
   if (!requestId || !serial) return;
-  debugLogPush(`remote (host): controlRequest from peerId=${peerId} serial=${serial} webCodecs=${!!supportsWebCodecs}`, 'evt');
+  const chosenQuality = SCRCPY_QUALITY_PRESETS[quality] ? quality : 'balanced';
+  debugLogPush(`remote (host): controlRequest from peerId=${peerId} serial=${serial} webCodecs=${!!supportsWebCodecs} quality=${chosenQuality}`, 'evt');
   const existing = remoteSession.controlBySerial.get(serial);
   if (existing) {
     if (existing.peerId === peerId) {
@@ -2072,6 +2073,7 @@ function handleControlRequest(data, peerId) {
     // Same viewer retrying while host hasn't clicked Grant/Deny yet — silently ignore so we don't auto-deny our own retry
     if (queued.peerId === peerId) {
       queued.requestId = requestId;
+      queued.quality = chosenQuality;
       return;
     }
     try { remoteSession.actions.controlResponse.send({ requestId, granted: false, serial, reason: 'A control request for this device is already pending host review' }, { target: peerId }); } catch (_) {}
@@ -2082,7 +2084,7 @@ function handleControlRequest(data, peerId) {
     return;
   }
   const wasEmpty = remoteSession.controlRequestQueue.length === 0;
-  remoteSession.controlRequestQueue.push({ peerId, serial, requestId, supportsWebCodecs: supportsWebCodecs !== false });
+  remoteSession.controlRequestQueue.push({ peerId, serial, requestId, supportsWebCodecs: supportsWebCodecs !== false, quality: chosenQuality });
   if (wasEmpty) showControlRequestPrompt();
 }
 
@@ -2126,15 +2128,17 @@ function grantControlRequest() {
   const next = remoteSession.controlRequestQueue.shift();
   hideControlRequestPrompt();
   if (next) {
-    const { peerId, serial, requestId, supportsWebCodecs } = next;
+    const { peerId, serial, requestId, supportsWebCodecs, quality } = next;
     if (!connectedDevices.has(serial)) {
       try { remoteSession.actions.controlResponse.send({ requestId, granted: false, serial, reason: 'Device not connected' }, { target: peerId }); } catch (_) {}
     } else {
       const grantId = crypto.randomUUID();
       const wantScrcpy = supportsWebCodecs !== false;
+      const chosenQuality = SCRCPY_QUALITY_PRESETS[quality] ? quality : 'balanced';
       remoteSession.controlBySerial.set(serial, {
         peerId, grantId, seq: -1, lastInputSeq: -1,
         useScrcpy: wantScrcpy, scrcpy: null, scrcpyVideoWidth: 0, scrcpyVideoHeight: 0,
+        scrcpyQuality: chosenQuality, streamGeneration: 0,
       });
       const resp = { requestId, granted: true, serial, grantId, scrcpy: wantScrcpy };
       try { remoteSession.actions.controlResponse.send(resp, { target: peerId }); } catch (_) {}
@@ -2145,9 +2149,9 @@ function grantControlRequest() {
         }
       }, 1200);
       showControlActiveBanner();
-      debugLogPush(`remote (host): granted control of ${serial} to peerId=${peerId} (scrcpy=${wantScrcpy})`, 'ok');
+      debugLogPush(`remote (host): granted control of ${serial} to peerId=${peerId} (scrcpy=${wantScrcpy}, quality=${chosenQuality})`, 'ok');
       if (wantScrcpy) {
-        startScrcpySession(peerId, serial, grantId);
+        startScrcpySession(peerId, serial, grantId, chosenQuality);
       } else {
         startScreencapLoop(peerId, serial, grantId);
       }
@@ -2224,6 +2228,12 @@ function hideControlActiveBanner() {
   if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
 }
 
+const SCRCPY_QUALITY_PRESETS = {
+  performance: { maxSize: 480, maxFps: 30, videoBitRate: 600_000, label: 'Performance' },
+  balanced: { maxSize: 720, maxFps: 30, videoBitRate: 1_500_000, label: 'Balanced' },
+  quality: { maxSize: 1080, maxFps: 60, videoBitRate: 4_000_000, label: 'Quality' },
+};
+
 let scrcpyServerBytesCache = null;
 async function loadScrcpyServerBytes() {
   if (scrcpyServerBytesCache) return scrcpyServerBytesCache;
@@ -2235,17 +2245,24 @@ async function loadScrcpyServerBytes() {
 
 // Primary remote-control video + input transport: pushes scrcpy-server.jar to the
 // Android device and streams hardware-encoded H.264 packets continuously over the Pi
-// WSS relay (no setTimeout polling loop, ~30fps, ~10ms input latency). Falls back
+// WSS relay (no setTimeout polling loop, ~30-60fps, ~10ms input latency). Falls back
 // automatically to startScreencapLoop() if scrcpy fails to start on a given device.
-async function startScrcpySession(peerId, serial, grantId) {
+async function startScrcpySession(peerId, serial, grantId, qualityKey) {
   const info = connectedDevices.get(serial);
   const entry = remoteSession?.controlBySerial?.get(serial);
   if (!info || !entry || entry.grantId !== grantId) return;
 
+  const preset = SCRCPY_QUALITY_PRESETS[qualityKey] || SCRCPY_QUALITY_PRESETS.balanced;
+  const gen = ++entry.streamGeneration;
+  const isCurrent = () => {
+    const cur = remoteSession?.controlBySerial?.get(serial);
+    return !!(cur && cur.grantId === grantId && cur.streamGeneration === gen);
+  };
+
   let client = null;
   try {
     const serverBytes = await loadScrcpyServerBytes();
-    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) return;
+    if (!isCurrent()) return;
 
     await AdbScrcpyClient.pushServer(
       info.adb,
@@ -2257,7 +2274,7 @@ async function startScrcpySession(peerId, serial, grantId) {
       }),
       DefaultServerPath
     );
-    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) return;
+    if (!isCurrent()) return;
 
     const options = new AdbScrcpyOptionsLatest({
       audio: true,
@@ -2267,16 +2284,16 @@ async function startScrcpySession(peerId, serial, grantId) {
       video: true,
       control: true,
       videoCodec: 'h264',
-      maxSize: 720,
-      maxFps: 30,
-      videoBitRate: 1_500_000,
+      maxSize: preset.maxSize,
+      maxFps: preset.maxFps,
+      videoBitRate: preset.videoBitRate,
       tunnelForward: true,
       stayAwake: true,
       cleanup: true,
     });
 
     client = await AdbScrcpyClient.start(info.adb, DefaultServerPath, options);
-    if (remoteSession?.controlBySerial?.get(serial)?.grantId !== grantId) {
+    if (!isCurrent()) {
       await client.close().catch(() => {});
       return;
     }
@@ -2303,9 +2320,7 @@ async function startScrcpySession(peerId, serial, grantId) {
           let audioSeq = 0;
           while (true) {
             const { done, value: packet } = await aReader.read();
-            if (done) break;
-            const cur = remoteSession?.controlBySerial?.get(serial);
-            if (!cur || cur.grantId !== grantId) break;
+            if (done || !isCurrent()) break;
             remoteSession.actions.scrcpyAudio.send({
               serial,
               grantId,
@@ -2330,14 +2345,13 @@ async function startScrcpySession(peerId, serial, grantId) {
       entry.scrcpyVideoHeight = height;
     });
 
-    debugLogPush(`remote (host): scrcpy H.264 stream started for ${serial} (${entry.scrcpyVideoWidth}x${entry.scrcpyVideoHeight})`, 'ok');
+    debugLogPush(`remote (host): scrcpy H.264 stream started for ${serial} (${entry.scrcpyVideoWidth}x${entry.scrcpyVideoHeight}, mode=${preset.label})`, 'ok');
 
     const reader = videoStream.stream.getReader();
     while (true) {
       const { done, value: packet } = await reader.read();
-      if (done) break;
+      if (done || !isCurrent()) break;
       const cur = remoteSession?.controlBySerial?.get(serial);
-      if (!cur || cur.grantId !== grantId) break;
       cur.seq++;
       const w = videoStream.width || cur.scrcpyVideoWidth || 0;
       const h = videoStream.height || cur.scrcpyVideoHeight || 0;
@@ -2355,10 +2369,11 @@ async function startScrcpySession(peerId, serial, grantId) {
     }
     try { reader.releaseLock(); } catch (_) {}
   } catch (err) {
-    debugLogPush(`remote (host): scrcpy failed for ${serial}: ${err && err.message || err} — falling back to screencap`, 'warn');
     if (client) { try { await client.close(); } catch (_) {} }
+    if (!isCurrent()) return;
+    debugLogPush(`remote (host): scrcpy failed for ${serial}: ${err && err.message || err} — falling back to screencap`, 'warn');
     const cur = remoteSession?.controlBySerial?.get(serial);
-    if (cur && cur.grantId === grantId) {
+    if (cur) {
       cur.scrcpy = null;
       cur.useScrcpy = false;
       startScreencapLoop(peerId, serial, grantId);
@@ -2366,10 +2381,10 @@ async function startScrcpySession(peerId, serial, grantId) {
     return;
   }
 
-  // Cleanly close if stream ended while still active
+  // Cleanly close if stream ended while still the current generation
   if (client) { try { await client.close(); } catch (_) {} }
-  const cur = remoteSession?.controlBySerial?.get(serial);
-  if (cur && cur.grantId === grantId) {
+  if (isCurrent()) {
+    const cur = remoteSession?.controlBySerial?.get(serial);
     cur.scrcpy = null;
     cur.useScrcpy = false;
     debugLogPush(`remote (host): scrcpy stream ended for ${serial} — falling back to screencap`, 'warn');
@@ -2466,6 +2481,22 @@ async function handleInputEvent(data, peerId) {
   entry.lastInputSeq = seq;
   const info = connectedDevices.get(serial);
   if (!info) return;
+
+  // Live quality/performance preset switch: bump streamGeneration, close current scrcpy,
+  // and restart with the new preset while keeping the same grantId (no re-approval needed).
+  if (data.type === 'setQuality') {
+    const q = SCRCPY_QUALITY_PRESETS[data.quality] ? data.quality : 'balanced';
+    if (entry.useScrcpy && entry.scrcpyQuality !== q) {
+      entry.scrcpyQuality = q;
+      entry.streamGeneration++;
+      const prevClient = entry.scrcpy;
+      entry.scrcpy = null;
+      if (prevClient) { try { await prevClient.close(); } catch (_) {} }
+      debugLogPush(`remote (host): switching scrcpy quality for ${serial} to ${q}`, 'evt');
+      startScrcpySession(peerId, serial, grantId, q);
+    }
+    return;
+  }
 
   // Rotation needs a read-modify-write round trip (query current state, compute the next
   // one, apply it, report back) — handled separately from the simple fire-and-forget
@@ -3689,6 +3720,31 @@ function updateAudioButtonUI(entry) {
   btn.innerHTML = entry.audioMuted ? '&#128263; Muted' : '&#128266; Sound On';
 }
 
+function getSelectedControlQuality() {
+  try {
+    const saved = localStorage.getItem('wai_scrcpy_quality');
+    if (saved && SCRCPY_QUALITY_PRESETS[saved]) return saved;
+  } catch (_) {}
+  return 'balanced';
+}
+
+function syncQualitySelectUI() {
+  const sel = document.getElementById('control-quality-select');
+  if (sel) sel.value = getSelectedControlQuality();
+}
+
+function changeControlQuality(quality) {
+  const q = SCRCPY_QUALITY_PRESETS[quality] ? quality : 'balanced';
+  try { localStorage.setItem('wai_scrcpy_quality', q); } catch (_) {}
+  const entry = getActiveControlEntry();
+  if (entry && entry.useScrcpy) {
+    // Reset decoder cleanly so the restarted stream's new SPS/PPS & resolution decode immediately
+    disposeViewerDecoder(entry);
+    entry.lastAudioSeq = -1;
+    sendInputEvent('setQuality', { quality: q });
+  }
+}
+
 function toggleControlAudio() {
   const entry = getActiveControlEntry();
   if (!entry) return;
@@ -3714,7 +3770,7 @@ function requestControl() {
   const sendReq = () => {
     if (!remoteSession || remoteSession.role !== 'viewer' || !remoteSession.hostPeerId) return;
     try {
-      remoteSession.actions.controlRequest.send({ requestId, serial, supportsWebCodecs }, { target: remoteSession.hostPeerId });
+      remoteSession.actions.controlRequest.send({ requestId, serial, supportsWebCodecs, quality: getSelectedControlQuality() }, { target: remoteSession.hostPeerId });
     } catch (_) {}
   };
 
@@ -3960,6 +4016,7 @@ function renderControlTab() {
   const img = document.getElementById('control-screen-img');
   const canvas = document.getElementById('control-screen-canvas');
   resetApkProgressUI();
+  syncQualitySelectUI();
   if (entry && entry.active) {
     setControlStatus('In control of ' + serial + (entry.useScrcpy ? ' (scrcpy)' : ''));
     reqBtn?.classList.add('hidden');
@@ -5709,6 +5766,7 @@ window.releaseControl = releaseControl;
 window.sendControlKey = sendControlKey;
 window.sendControlText = sendControlText;
 window.toggleControlAudio = toggleControlAudio;
+window.changeControlQuality = changeControlQuality;
 window.grantControlRequest = grantControlRequest;
 window.denyControlRequest = denyControlRequest;
 window.stopControlSession = stopControlSession;

@@ -917,6 +917,11 @@
             <h3>Remote Control <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(scrcpy H.264 video + Opus audio + touch, device muted while streaming)</span></h3>
             <div class="panel-actions">
               <span id="control-status" class="badge">Not in control</span>
+              <select id="control-quality-select" class="btn btn-sm" onchange="changeControlQuality(this.value)" title="Select scrcpy video quality vs performance">
+                <option value="performance">Performance (480p)</option>
+                <option value="balanced" selected>Balanced (720p)</option>
+                <option value="quality">Quality (1080p 60fps)</option>
+              </select>
               <button id="btn-toggle-audio" class="btn btn-sm hidden" onclick="toggleControlAudio()" title="Mute or unmute mirrored device audio">&#128266; Sound On</button>
               <button id="btn-request-control" class="btn btn-sm" onclick="requestControl()">Request Control</button>
               <button id="btn-release-control" class="btn btn-sm hidden" onclick="releaseControl()">Release Control</button>
@@ -980,6 +985,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026120904"></script>
+<script type="module" src="bundle.js?v=2026120905"></script>
 </body>
 </html>
