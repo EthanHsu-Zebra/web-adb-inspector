@@ -1,8 +1,9 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.38.0';
+const APP_VERSION = '1.39.0';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
+  AdbServerClient,
   ADB_DAEMON_DEFAULT_FEATURES,
   ADB_DAEMON_DEFAULT_INITIAL_PAYLOAD_SIZE,
 } from '@yume-chan/adb';
@@ -1504,25 +1505,27 @@ function disconnectOne(serial) {
   try { info.transport.close(); } catch(e) {}
   connectedDevices.delete(serial);
   notifyDeviceRemoved(serial);
-  // Move to available — build a clean entry (don't reuse stale usbDevice reference)
-  const usbId = info._usbId || {};
-  const usbKey = usbId.serial || (usbId.vendorId + ':' + usbId.productId + ':' + Date.now());
-  debugLogPush(`disconnectOne: moved ${serial} to availableDevices as key=${usbKey}`, 'ok');
-  // Remove any existing entry for this USB device first (prevent duplicates)
-  for (const [akey, ainfo] of availableDevices) {
-    if (ainfo._usbId && ainfo._usbId.vendorId === usbId.vendorId && ainfo._usbId.productId === usbId.productId) {
-      if (!usbId.serial || ainfo._usbId.serial === usbId.serial) {
-        availableDevices.delete(akey);
-        break;
+  // Move to available — only for WebUSB devices (ADB Bridge devices are managed by local adb server)
+  if (!info._viaBridge) {
+    const usbId = info._usbId || {};
+    const usbKey = usbId.serial || (usbId.vendorId + ':' + usbId.productId + ':' + Date.now());
+    debugLogPush(`disconnectOne: moved ${serial} to availableDevices as key=${usbKey}`, 'ok');
+    // Remove any existing entry for this USB device first (prevent duplicates)
+    for (const [akey, ainfo] of availableDevices) {
+      if (ainfo._usbId && ainfo._usbId.vendorId === usbId.vendorId && ainfo._usbId.productId === usbId.productId) {
+        if (!usbId.serial || ainfo._usbId.serial === usbId.serial) {
+          availableDevices.delete(akey);
+          break;
+        }
       }
     }
+    // Store without stale usbDevice — connectAvailable() will get a fresh one from getDevices()
+    availableDevices.set(usbKey, {
+      adb: null, usbDevice: null, transport: null,
+      _displayName: info._displayName,
+      _usbId: usbId,
+    });
   }
-  // Store without stale usbDevice — connectAvailable() will get a fresh one from getDevices()
-  availableDevices.set(usbKey, {
-    adb: null, usbDevice: null, transport: null,
-    _displayName: info._displayName,
-    _usbId: usbId,
-  });
   disconnectingSerial = null;
   if (activeSerial === serial) {
     activeSerial = connectedDevices.size > 0 ? connectedDevices.keys().next().value : null;
@@ -3727,6 +3730,7 @@ function leaveRemoteSession() {
 
 function renderViewerShell() {
   document.getElementById('btn-scan')?.classList.add('hidden');
+  document.getElementById('btn-adb-bridge')?.classList.add('hidden');
   document.getElementById('btn-share')?.classList.add('hidden');
   document.getElementById('welcome-msg')?.classList.add('hidden');
   document.getElementById('available-section')?.classList.add('hidden');
@@ -5907,7 +5911,208 @@ window.dataCache = dataCache;
 window.toggleDebugConsole = toggleDebugConsole;
 window.clearDebugLog = clearDebugLog;
 window.copyDebugLog = copyDebugLog;
+// --- Local ADB Server Bridge (USB + tcpip 5555 + emulators without adb kill-server) ---
+const ADB_BRIDGE_HTTP = 'http://127.0.0.1:5038';
+const ADB_BRIDGE_WS = 'ws://127.0.0.1:5038';
+
+class WsAdbServerConnector {
+  constructor(url) { this.url = url; }
+  connect(options) {
+    return new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const ws = new WebSocket(this.url);
+      ws.binaryType = 'arraybuffer';
+      let opened = false;
+      let resolveClosed;
+      const closed = new Promise((res) => { resolveClosed = res; });
+
+      const onAbort = () => { try { ws.close(); } catch (_) {} };
+      options?.signal?.addEventListener?.('abort', onAbort, { once: true });
+
+      ws.onerror = () => {
+        if (!opened) reject(new Error('Failed to connect to local ADB Bridge (' + this.url + ')'));
+      };
+      ws.onclose = () => {
+        options?.signal?.removeEventListener?.('abort', onAbort);
+        resolveClosed(undefined);
+        if (!opened) reject(new Error('ADB Bridge socket closed before open'));
+      };
+      ws.onopen = () => {
+        opened = true;
+        const readable = new ReadableStream({
+          start(controller) {
+            ws.onmessage = (e) => {
+              try { controller.enqueue(new Uint8Array(e.data)); } catch (_) {}
+            };
+            ws.onclose = () => {
+              options?.signal?.removeEventListener?.('abort', onAbort);
+              resolveClosed(undefined);
+              try { controller.close(); } catch (_) {}
+            };
+            ws.onerror = (err) => {
+              try { controller.error(err); } catch (_) {}
+            };
+          },
+          cancel() { try { ws.close(); } catch (_) {} },
+        });
+        const writable = new WritableStream({
+          write(chunk) {
+            const bytes = chunk instanceof Uint8Array ? chunk : chunk?.value;
+            if (bytes && ws.readyState === WebSocket.OPEN) ws.send(bytes);
+            if (chunk && typeof chunk.consume === 'function') chunk.consume();
+          },
+          close() { try { ws.close(); } catch (_) {} },
+          abort() { try { ws.close(); } catch (_) {} },
+        });
+        resolve({
+          readable,
+          writable,
+          get closed() { return closed; },
+          close() { try { ws.close(); } catch (_) {} },
+        });
+      };
+    });
+  }
+  addReverseTunnel() { throw new Error('Reverse tunnels not supported over WS ADB bridge'); }
+  removeReverseTunnel() {}
+  clearReverseTunnels() {}
+}
+
+function hideAdbBridgeModal() {
+  const el = document.getElementById('adb-bridge-modal-overlay');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+
+function showAdbBridgeHelpModal(errMsg) {
+  hideAdbBridgeModal();
+  const overlay = document.createElement('div');
+  overlay.id = 'adb-bridge-modal-overlay';
+  overlay.className = 'modal-overlay';
+  overlay.onclick = (e) => { if (e.target === overlay) hideAdbBridgeModal(); };
+
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  box.style.minWidth = '360px';
+  box.style.maxWidth = '520px';
+  box.innerHTML =
+    '<h3 style="margin:0 0 10px;font-size:18px;">Local ADB Bridge Not Running</h3>' +
+    '<p style="font-size:13px;color:var(--muted);margin-bottom:10px;">To connect all devices from your local <code>adb</code> server (USB, <code>adb tcpip 5555</code> Wi-Fi, and emulators) without running <code>adb kill-server</code>, start the lightweight localhost bridge on this PC:</p>' +
+    '<pre style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;overflow-x:auto;margin:0 0 10px;">cd adb-bridge &amp;&amp; npm install &amp;&amp; npm start</pre>' +
+    (errMsg ? ('<div style="font-size:12px;color:var(--yellow);margin-bottom:12px;">' + esc(errMsg) + '</div>') : '') +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
+    '<button class="btn btn-sm" id="adb-bridge-close-btn">Close</button>' +
+    '<button class="btn" id="adb-bridge-retry-btn">Retry Connection</button></div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  document.getElementById('adb-bridge-close-btn').onclick = hideAdbBridgeModal;
+  document.getElementById('adb-bridge-retry-btn').onclick = () => { hideAdbBridgeModal(); connectAdbBridge(); };
+}
+
+async function connectAdbBridge() {
+  if (isViewerMode()) return;
+  setStatus('Checking local ADB Bridge (127.0.0.1:5038)...', 'info');
+  try {
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(ADB_BRIDGE_HTTP + '/health', { cache: 'no-store', signal: controller.signal });
+    clearTimeout(t);
+    if (!res.ok) throw new Error('Bridge returned HTTP ' + res.status);
+  } catch (_) {
+    setStatus('Local ADB Bridge not running on 127.0.0.1:5038', 'warn');
+    showAdbBridgeHelpModal('Bridge not detected on http://127.0.0.1:5038');
+    return;
+  }
+
+  try {
+    const serverClient = new AdbServerClient(new WsAdbServerConnector(ADB_BRIDGE_WS));
+    const devices = await serverClient.getDevices(['device']);
+    debugLogPush(`connectAdbBridge: adb server reported ${devices.length} online device(s): [${devices.map(d => d.serial).join(', ')}]`, 'evt');
+    if (devices.length === 0) {
+      setStatus('ADB Bridge connected, but `adb devices` has no online devices', 'warn');
+      return;
+    }
+
+    let added = 0;
+    let firstNewSerial = null;
+    for (const dev of devices) {
+      try {
+        const transport = await serverClient.createTransport({ transportId: dev.transportId });
+        const adb = new Adb(transport);
+        let adbSerial = dev.serial;
+        let displayName = dev.model || dev.serial;
+        let manufacturer = '';
+        try {
+          const roSerial = (await adb.getProp('ro.serialno')).trim();
+          if (roSerial && !dev.serial.includes(':')) adbSerial = roSerial;
+          const brand = (await adb.getProp('ro.product.brand')).trim();
+          const model = (await adb.getProp('ro.product.model')).trim();
+          manufacturer = (await adb.getProp('ro.product.odm.manufacturer')).trim() || (await adb.getProp('ro.product.manufacturer')).trim();
+          if (brand || model) displayName = (brand + ' ' + model).trim();
+        } catch (_) {}
+
+        const tag = dev.serial.includes(':') ? 'TCP' : 'ADB';
+        const key = dev.serial.includes(':') ? dev.serial : adbSerial;
+        if (connectedDevices.has(key)) {
+          try { await transport.close(); } catch (_) {}
+          continue;
+        }
+
+        const hbKey = 'hb-' + key;
+        if (window[hbKey]) clearInterval(window[hbKey]);
+        window[hbKey] = setInterval(async () => {
+          if (!connectedDevices.has(key)) { clearInterval(window[hbKey]); delete window[hbKey]; return; }
+          try {
+            await Promise.race([
+              adb.getProp('ro.build.id'),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
+            ]);
+          } catch (_) {
+            clearInterval(window[hbKey]);
+            delete window[hbKey];
+            if (connectedDevices.has(key)) {
+              try { transport.close(); } catch (_) {}
+              connectedDevices.delete(key);
+              notifyDeviceRemoved(key);
+              if (activeSerial === key) activeSerial = connectedDevices.size > 0 ? connectedDevices.keys().next().value : null;
+              renderDeviceList();
+              setStatus(`ADB Bridge device disconnected: ${displayName}`, 'warn');
+            }
+          }
+        }, 4000);
+
+        connectedDevices.set(key, {
+          adb,
+          usbDevice: null,
+          transport,
+          _displayName: `${displayName} [${tag}]`,
+          _manufacturer: manufacturer,
+          _usbId: null,
+          _viaBridge: true,
+          _transportId: dev.transportId,
+        });
+        added++;
+        if (!firstNewSerial) firstNewSerial = key;
+        debugLogPush(`connectAdbBridge: connected ${key} (${displayName}, mfr=${manufacturer || 'unknown'}, via=${tag})`, 'ok');
+      } catch (err) {
+        debugLogPush(`connectAdbBridge: failed to attach ${dev.serial}: ${err && err.message || err}`, 'err');
+      }
+    }
+
+    renderDeviceList();
+    if (firstNewSerial) selectDevice(firstNewSerial);
+    setStatus(added > 0 ? `Connected ${added} device(s) via ADB Bridge` : 'All ADB server devices already connected', 'ok');
+  } catch (err) {
+    debugLogPush(`connectAdbBridge failed: ${err && err.message || err}`, 'err');
+    setStatus('ADB Bridge error: ' + (err && err.message || err), 'err');
+    showAdbBridgeHelpModal('Could not talk to local adb server on 127.0.0.1:5037 — make sure `adb start-server` is running.');
+  }
+}
+
 window.scanDevices = scanDevices;
+window.connectAdbBridge = connectAdbBridge;
 window.disconnectDevice = disconnectDevice;
 window.disconnectOne = disconnectOne;
 window.switchTab = switchTab;

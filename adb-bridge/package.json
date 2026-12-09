@@ -1,0 +1,17 @@
+{
+  "name": "web-adb-inspector-bridge",
+  "version": "1.0.0",
+  "description": "Localhost-only WebSocket bridge to the local adb server (127.0.0.1:5037) so web-adb-inspector can access USB, tcpip 5555, and emulator devices without adb kill-server.",
+  "private": true,
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
