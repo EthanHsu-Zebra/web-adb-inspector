@@ -728,7 +728,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121002">
+<link rel="stylesheet" href="bundle.css?v=2026121003">
 </head>
 <body>
 
@@ -887,6 +887,19 @@
           <div class="panel-header">
             <h3>ADB Shell <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(interactive terminal &mdash; also understands <code>adb push</code> / <code>pull</code> / <code>install</code>)</span></h3>
             <div class="panel-actions">
+              <button class="btn btn-sm" onclick="shellPushDialog()" title="Choose file(s) on this computer and push them to the device">&#8593; Push file</button>
+              <button class="btn btn-sm" onclick="shellPullDialog()" title="Pull a file from the device to your Downloads folder">&#8595; Pull file</button>
+              <select class="btn btn-sm" onchange="shellAdbMenu(this)" title="Run an adb command on this device">
+                <option value="">adb &#9662;</option>
+                <option value="root">adb root</option>
+                <option value="unroot">adb unroot</option>
+                <option value="remount">adb remount</option>
+                <option value="devices">adb devices</option>
+                <option value="get-state">adb get-state</option>
+                <option value="reboot">adb reboot</option>
+                <option value="reboot bootloader">adb reboot bootloader</option>
+                <option value="reboot recovery">adb reboot recovery</option>
+              </select>
               <button class="btn btn-sm" onclick="restartShell()" title="Close this shell and open a fresh one">Restart</button>
               <button class="btn btn-sm" onclick="clearShell()">Clear</button>
             </div>
@@ -906,6 +919,19 @@
           <div class="panel-header">
             <h3>Remote Shell <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(interactive terminal on the host's connected device)</span></h3>
             <div class="panel-actions">
+              <button class="btn btn-sm" onclick="shellPushDialog()" title="Choose file(s) on this computer and push them to the device">&#8593; Push file</button>
+              <button class="btn btn-sm" onclick="shellPullDialog()" title="Pull a file from the device to your Downloads folder">&#8595; Pull file</button>
+              <select class="btn btn-sm" onchange="shellAdbMenu(this)" title="Run an adb command on this device">
+                <option value="">adb &#9662;</option>
+                <option value="root">adb root</option>
+                <option value="unroot">adb unroot</option>
+                <option value="remount">adb remount</option>
+                <option value="devices">adb devices</option>
+                <option value="get-state">adb get-state</option>
+                <option value="reboot">adb reboot</option>
+                <option value="reboot bootloader">adb reboot bootloader</option>
+                <option value="reboot recovery">adb reboot recovery</option>
+              </select>
               <button class="btn btn-sm" onclick="restartViewerShell()" title="Close this shell and open a fresh one">Restart</button>
               <button class="btn btn-sm" onclick="clearViewerShell()">Clear</button>
             </div>
@@ -998,6 +1024,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121002"></script>
+<script type="module" src="bundle.js?v=2026121003"></script>
 </body>
 </html>

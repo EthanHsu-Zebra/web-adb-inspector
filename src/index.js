@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.41.0';
+const APP_VERSION = '1.42.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -1724,7 +1724,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat', 'shellMask', 'termOpen', 'termData', 'termResize', 'termClose']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'shellMask', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1869,6 +1869,8 @@ async function startShareSessionWithToken(relayToken, tokenName) {
   actions.termData.onMessage = (data, ctx) => handleTermData(data, ctx.peerId);
   actions.termResize.onMessage = (data, ctx) => handleTermResize(data, ctx.peerId);
   actions.termClose.onMessage = (data, ctx) => handleTermClose(data, ctx.peerId);
+  actions.fileCtl.onMessage = (data, ctx) => handleFileCtl(data, ctx.peerId);
+  actions.fileChunk.onMessage = (data, ctx) => handleFileChunk(data, ctx.peerId);
   actions.inputEvent.onMessage = (data, ctx) => handleInputEvent(data, ctx.peerId);
   actions.apkTransferStart.onMessage = (data, ctx) => handleApkTransferStart(data, ctx.peerId);
   actions.apkTransferChunk.onMessage = (data, ctx) => handleApkTransferChunk(data, ctx.peerId);
@@ -1935,6 +1937,7 @@ async function stopShareSession() {
   if (remoteSession.viewerPruneInterval) clearInterval(remoteSession.viewerPruneInterval);
   try { remoteSession.actions.bye.send({ reason: 'host_stopped' }); } catch (_) {}
   closeTermSessionsWhere(() => true, 'Host stopped sharing', false);
+  closeFileOpsWhere(() => true, 'Host stopped sharing');
   await new Promise((res) => setTimeout(res, 200));
   await revokeViewerTicket(remoteSession.relayToken, remoteSession.viewerTicket);
   try { remoteSession.actions._fallback.close(); } catch (_) {}
@@ -2166,6 +2169,7 @@ function handlePeerLeaveHost(peerId) {
   const alias = remoteSession.peerAliases.get(peerId);
   if (alias) { remoteSession.viewers.delete(alias); remoteSession.peerAliases.delete(peerId); }
   closeTermSessionsWhere((t) => t.peerId === peerId || (alias && t.peerId === alias), 'viewer left', false);
+  closeFileOpsWhere((o) => o.peerId === peerId || (alias && o.peerId === alias), 'viewer left');
   // They're already gone — no point sending controlRevoked, just clean up locally.
   let hadControl = false;
   for (const [serial, entry] of Array.from(remoteSession.controlBySerial)) {
@@ -2775,6 +2779,7 @@ async function handleInputEvent(data, peerId) {
 function notifyDeviceRemoved(serial) {
   disposeShellSession(serial);
   closeTermSessionsWhere((t) => t.serial === serial, 'Device disconnected', true);
+  closeFileOpsWhere((o) => o.serial === serial, 'Device disconnected');
   if (!remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.controlBySerial.has(serial)) stopControlSession(serial, 'device disconnected');
   const before = remoteSession.controlRequestQueue.length;
@@ -3663,6 +3668,14 @@ function joinAsViewer(roomId, password, relayToken) {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
     handleViewerTermClose(data);
   };
+  actions.fileCtl.onMessage = (data, ctx) => {
+    if (ctx.peerId !== remoteSession.hostPeerId) return;
+    handleViewerFileCtl(data);
+  };
+  actions.fileChunk.onMessage = (data, ctx) => {
+    if (ctx.peerId !== remoteSession.hostPeerId) return;
+    handleViewerFileChunk(data);
+  };
   actions.tabDataPush.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) {
       debugLogPush(`remote (viewer): tabDataPush IGNORED — from peerId=${ctx.peerId}, expected hostPeerId=${remoteSession.hostPeerId} (serial=${data?.serial} tab=${data?.tab})`, 'warn');
@@ -3774,6 +3787,7 @@ function setViewerStatus(text, type) {
 function showHostDisconnectedBanner() {
   setViewerStatus('Host disconnected', 'err');
   markAllViewerTermsEnded('host disconnected');
+  for (const op of (remoteSession?.fileOps?.values() || [])) { const e = new Error('host disconnected'); op.failed = e; op.ready?.reject(e); op.done?.reject(e); op.settle?.reject(e); op.wake?.(); }
   if (remoteSession?.heartbeatInterval) clearInterval(remoteSession.heartbeatInterval);
 }
 
@@ -5734,127 +5748,613 @@ function fmtBytes(n) {
   return (n / 1048576).toFixed(1) + ' MB';
 }
 
-async function shellPushFile(sync, file, dest, out, signal) {
-  const t0 = performance.now();
-  let sent = 0, lastDraw = 0;
-  const counting = new TransformStream({
-    transform(chunk, ctl) {
-      if (signal.aborted) throw new Error('interrupted');
-      sent += chunk.length;
-      const now = performance.now();
-      if (now - lastDraw > 120) {
-        lastDraw = now;
-        out('\r\x1b[K[' + String(Math.floor(sent * 100 / Math.max(1, file.size))).padStart(3) + '%] ' + dest);
-      }
-      ctl.enqueue(chunk);
-    },
-  });
-  await sync.write({
-    filename: dest,
-    file: file.stream().pipeThrough(counting),
-    permission: 0o644,
-    mtime: Math.floor(file.lastModified / 1000),
-  });
-  const secs = Math.max(0.001, (performance.now() - t0) / 1000);
-  out('\r\x1b[K' + dest + ': 1 file pushed, 0 skipped. ' + (file.size / 1048576 / secs).toFixed(1) + ' MB/s (' + file.size + ' bytes in ' + secs.toFixed(3) + 's)\n');
+// --- adb commands inside the terminals (host AND viewer) ---
+// One command runner (runAdbLine) shared by both terminals, talking to a "backend":
+//   host backend   -> straight to the USB device (sync/shell/socket services)
+//   viewer backend -> asks the HOST to do it over the relay (fileCtl/fileChunk actions)
+// Backend API: devices(), isDirectory(path), push(file, dest, onProgress, signal),
+//              pull(path, onProgress, signal) -> {name, blob, size}, exec(op, args, signal) -> text.
+const FILE_CHUNK_BYTES = 96 * 1024;
+const FILE_WINDOW = 8;                       // un-acked chunks in flight (~768KB)
+const FILE_STALL_MS = 45000;                 // no progress for this long -> fail
+const MAX_PUSH_BYTES = 1024 * 1024 * 1024;
+const ADB_EXEC_OPS = ['root', 'unroot', 'remount', 'reboot', 'uninstall', 'install', 'get-state', 'isdir'];
+
+function adbHelpText() {
+  return 'Supported in the web terminal:\n' +
+    '  adb push <local> <remote>   (a file picker opens for the local file)\n' +
+    '  adb pull <remote> [local]   (saved through the browser)\n' +
+    '  adb install [-r -d -g -t] <apk>   adb uninstall <package>\n' +
+    '  adb root | unroot | remount | reboot [bootloader|recovery|sideload|fastboot]\n' +
+    '  adb devices | get-state | shell <cmd> | logcat [args]\n' +
+    'Anything else is a normal device command: type it without the "adb" prefix.\n';
 }
 
-async function runAdbCommandInTerminal(serial, line) {
-  const s = shellSessions.get(serial);
+async function runAdbLine(line, backend, io, signal) {
+  const out = io.out;
+  const args = shellWords(line).slice(1);
+  const sub = args.shift();
+  const fail = (m) => { throw new Error(m); };
+  const progress = (label) => (sent, total) => {
+    out('\r\x1b[K[' + String(Math.floor(sent * 100 / Math.max(1, total))).padStart(3) + '%] ' + label);
+  };
+  if (sub === 'shell') {
+    const rest = line.replace(/^adb\s+shell\s*/, '');
+    if (rest) return { forward: rest };
+    out('Already inside a device shell.\n');
+    return {};
+  }
+  if (sub === 'logcat') return { forward: line.replace(/^adb\s+/, '') };
+  io.echo(line);
+  if (sub === 'push') {
+    const pos = args.filter((a) => !a.startsWith('-'));
+    if (pos.length < 2) fail('usage: adb push <local> <remote>');
+    const remote = pos[pos.length - 1];
+    const locals = pos.slice(0, -1);
+    out('\x1b[90m(browsers can\'t read a typed local path — choose the file' + (locals.length > 1 ? 's' : '') + ' for "' + locals.join(', ') + '" in the picker; Ctrl+C cancels)\x1b[0m\n');
+    const files = await io.pick({ multiple: locals.length > 1 });
+    if (!files.length) fail('no file selected');
+    const isDir = remote.endsWith('/') || await backend.isDirectory(remote);
+    if (files.length > 1 && !isDir) fail(remote + ': not a directory');
+    for (const f of files) {
+      if (f.size > MAX_PUSH_BYTES) fail(f.name + ': larger than the ' + (MAX_PUSH_BYTES / 1048576) + ' MB limit');
+      const dest = isDir ? remote.replace(/\/+$/, '') + '/' + f.name : remote;
+      const t0 = performance.now();
+      await backend.push(f, dest, progress(dest), signal);
+      const secs = Math.max(0.001, (performance.now() - t0) / 1000);
+      out('\r\x1b[K' + dest + ': 1 file pushed, 0 skipped. ' + (f.size / 1048576 / secs).toFixed(1) + ' MB/s (' + f.size + ' bytes in ' + secs.toFixed(3) + 's)\n');
+    }
+  } else if (sub === 'pull') {
+    const pos = args.filter((a) => !a.startsWith('-'));
+    if (pos.length < 1) fail('usage: adb pull <remote> [local]');
+    const remote = pos[0];
+    const t0 = performance.now();
+    const res = await backend.pull(remote, progress(remote), signal);
+    const localName = (pos[1] || '').split(/[\\/]/).filter(Boolean).pop() || res.name || 'pulled-file';
+    const url = URL.createObjectURL(res.blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = localName; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    const secs = Math.max(0.001, (performance.now() - t0) / 1000);
+    out('\r\x1b[K' + remote + ': 1 file pulled, 0 skipped. ' + (res.size / 1048576 / secs).toFixed(1) + ' MB/s (' + res.size + ' bytes in ' + secs.toFixed(3) + 's)\nSaved by the browser as "' + localName + '" in your Downloads folder.\n');
+  } else if (sub === 'install') {
+    const flags = args.filter((a) => /^-(r|d|g|t|l|s)$/.test(a));
+    out('\x1b[90m(choose the .apk in the picker; Ctrl+C cancels)\x1b[0m\n');
+    const files = await io.pick({ accept: '.apk' });
+    if (!files.length) fail('no file selected');
+    const f = files[0];
+    const dest = '/data/local/tmp/' + f.name.replace(/[^\w.\-]/g, '_');
+    await backend.push(f, dest, progress(dest), signal);
+    out('\r\x1b[KPerforming Install\n');
+    out((await backend.exec('install', [dest, ...flags], signal)).trim() + '\n');
+  } else if (sub === 'uninstall') {
+    const pkg = args.filter((a) => !a.startsWith('-')).pop();
+    if (!pkg) fail('usage: adb uninstall <package>');
+    out((await backend.exec('uninstall', [pkg], signal)).trim() + '\n');
+  } else if (sub === 'devices') {
+    out('List of devices attached\n');
+    for (const k of backend.devices()) out(k + '\tdevice\n');
+  } else if (sub === 'get-state') {
+    out((await backend.exec('get-state', [], signal)).trim() + '\n');
+  } else if (sub === 'root' || sub === 'unroot' || sub === 'remount') {
+    out((await backend.exec(sub, [], signal)).trim() + '\n');
+    if (sub !== 'remount') out('\x1b[90m(adbd restarts — the device reconnects in a few seconds; click Connect if it doesn\'t)\x1b[0m\n');
+  } else if (sub === 'reboot') {
+    out((await backend.exec('reboot', [args[0] || ''], signal)).trim() + '\n');
+  } else {
+    out('adb: "' + (sub || '') + '" is not supported in the web terminal.\n' + adbHelpText());
+  }
+  return {};
+}
+
+// ---- host backend: straight to the USB device ----
+async function hostPushStream(adb, readable, dest, mtimeSec) {
+  const sync = await adb.sync();
+  try {
+    await sync.write({ filename: dest, file: readable, permission: 0o644, mtime: mtimeSec });
+  } finally { await sync.dispose(); }
+}
+
+async function hostExec(serial, op, args) {
   const info = connectedDevices.get(serial);
-  if (!s || !info) return;
+  if (!info) throw new Error('Device not connected');
+  const adb = info.adb;
+  if (!ADB_EXEC_OPS.includes(op)) throw new Error('unsupported command: ' + op);
+  if (op === 'root' || op === 'unroot' || op === 'remount') {
+    try {
+      return (await adb.createSocketAndWait(op + ':')) || (op + ': done');
+    } catch (err) {
+      // adbd drops the connection while restarting — that IS the success path for root/unroot.
+      if (op !== 'remount') return 'restarting adbd as ' + (op === 'root' ? 'root' : 'non-root');
+      throw err;
+    }
+  }
+  if (op === 'reboot') {
+    const mode = String(args[0] || '');
+    if (!/^[a-z\-]*$/.test(mode)) throw new Error('bad reboot mode');
+    try { await adb.power.reboot(mode); } catch (_) {}
+    return 'rebooting' + (mode ? ' into ' + mode : '') + '...';
+  }
+  if (op === 'get-state') return 'device';
+  if (op === 'isdir') {
+    const sync = await adb.sync();
+    try { return (await sync.isDirectory(String(args[0] || ''))) ? 'yes' : 'no'; } finally { await sync.dispose(); }
+  }
+  if (op === 'uninstall') {
+    const pkg = String(args[0] || '');
+    if (!/^[\w.]+$/.test(pkg)) throw new Error('bad package name');
+    return await adbShellTimed(adb, 'pm uninstall ' + shQuote(pkg) + ' 2>&1', 60000);
+  }
+  if (op === 'install') {
+    const [path, ...flags] = args.map(String);
+    if (!path || !path.startsWith('/data/local/tmp/')) throw new Error('bad install path');
+    const f = flags.filter((x) => /^-(r|d|g|t|l|s)$/.test(x));
+    try { return await adbShellTimed(adb, 'pm install ' + f.join(' ') + ' ' + shQuote(path) + ' 2>&1', 180000); }
+    finally { try { await adb.rm(path, { force: true }); } catch (_) {} }
+  }
+  throw new Error('unsupported command: ' + op);
+}
+
+function makeHostAdbBackend(serial) {
+  const adbOf = () => { const i = connectedDevices.get(serial); if (!i) throw new Error('Device not connected'); return i.adb; };
+  return {
+    devices: () => Array.from(connectedDevices.keys()),
+    async isDirectory(p) { return (await hostExec(serial, 'isdir', [p])) === 'yes'; },
+    async push(file, dest, onProgress, signal) {
+      let sent = 0, last = 0;
+      const counting = new TransformStream({
+        transform(chunk, ctl) {
+          if (signal.aborted) throw new Error('interrupted');
+          sent += chunk.length;
+          const now = performance.now();
+          if (now - last > 120) { last = now; onProgress(sent, file.size); }
+          ctl.enqueue(chunk);
+        },
+      });
+      await hostPushStream(adbOf(), file.stream().pipeThrough(counting), dest, Math.floor(file.lastModified / 1000));
+    },
+    async pull(path, onProgress, signal) {
+      const sync = await adbOf().sync();
+      try {
+        if (await sync.isDirectory(path)) throw new Error(path + ': pulling directories is not supported in the web terminal');
+        let size = 0;
+        try { size = Number((await sync.lstat(path)).size || 0); } catch (_) {}
+        const chunks = [];
+        let got = 0, last = 0;
+        const reader = sync.read(path).getReader();
+        for (;;) {
+          if (signal.aborted) throw new Error('interrupted');
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value); got += value.length;
+          const now = performance.now();
+          if (now - last > 120) { last = now; onProgress(got, size || got); }
+        }
+        return { name: path.split('/').filter(Boolean).pop() || 'pulled-file', blob: new Blob(chunks, { type: 'application/octet-stream' }), size: got };
+      } finally { await sync.dispose(); }
+    },
+    exec: (op, args) => hostExec(serial, op, args),
+  };
+}
+
+// ---- host terminal glue ----
+// opts.noWipe: command came from a button (nothing typed on the device line to wipe);
+// opts.pick: pre-chosen files (button flow) instead of opening the picker.
+async function runAdbCommandInTerminal(serial, line, opts = {}) {
+  const s = shellSessions.get(serial);
+  if (!s || !connectedDevices.has(serial)) return;
   s.busy = true;
   const ac = new AbortController();
   s.abort = ac;
   const out = (t) => s.term.write(String(t).replace(/\r?\n/g, '\r\n'));
-  shellSend(serial, '\x15'); // wipe the typed text from the device's own line buffer/display
-  await new Promise((r) => setTimeout(r, 80));
+  if (opts.noWipe) out('\r\n'); else { shellSend(serial, '\x15'); await new Promise((r) => setTimeout(r, 80)); }
+  const io = {
+    out,
+    echo: (l) => out(l + '\n'),
+    pick: opts.pick || ((o) => pickLocalFiles({ ...o, signal: ac.signal })),
+  };
   let forward = '';
   try {
-    const args = shellWords(line).slice(1);
-    const sub = args.shift();
-    if (sub === 'shell') {
-      // `adb shell <cmd>` from inside a device shell: just run <cmd> right here.
-      const rest = line.replace(/^adb\s+shell\s*/, '');
-      if (rest) forward = rest; else out('Already inside a device shell.\n');
-    } else {
-      out(line + '\n');
-      if (sub === 'push') {
-        const pos = args.filter((a) => !a.startsWith('-'));
-        if (pos.length < 2) throw new Error('usage: adb push <local> <remote>');
-        const remote = pos[pos.length - 1];
-        const locals = pos.slice(0, -1);
-        out('\x1b[90m(browsers can\'t read a typed local path — choose the file' + (locals.length > 1 ? 's' : '') + ' for "' + locals.join(', ') + '" in the picker)\x1b[0m\n');
-        const files = await pickLocalFiles({ multiple: locals.length > 1, signal: ac.signal });
-        if (!files.length) throw new Error('no file selected');
-        const sync = await info.adb.sync();
-        try {
-          const isDir = remote.endsWith('/') || await sync.isDirectory(remote);
-          if (files.length > 1 && !isDir) throw new Error(remote + ': not a directory');
-          for (const f of files) {
-            const dest = isDir ? remote.replace(/\/+$/, '') + '/' + f.name : remote;
-            await shellPushFile(sync, f, dest, out, ac.signal);
-          }
-        } finally { await sync.dispose(); }
-      } else if (sub === 'pull') {
-        const pos = args.filter((a) => !a.startsWith('-'));
-        if (pos.length < 1) throw new Error('usage: adb pull <remote> [local]');
-        const remote = pos[0];
-        const localName = (pos[1] || '').split(/[\\/]/).filter(Boolean).pop() || remote.split('/').filter(Boolean).pop() || 'pulled-file';
-        const sync = await info.adb.sync();
-        try {
-          if (await sync.isDirectory(remote)) throw new Error(remote + ': pulling directories is not supported in the web terminal');
-          let size = 0;
-          try { size = Number((await sync.lstat(remote)).size || 0); } catch (_) {}
-          const t0 = performance.now();
-          const chunks = [];
-          let got = 0, lastDraw = 0;
-          const reader = sync.read(remote).getReader();
-          for (;;) {
-            if (ac.signal.aborted) throw new Error('interrupted');
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            got += value.length;
-            const now = performance.now();
-            if (now - lastDraw > 120) { lastDraw = now; out('\r\x1b[K[' + (size ? String(Math.floor(got * 100 / size)).padStart(3) + '%' : fmtBytes(got)) + '] ' + remote); }
-          }
-          const blob = new Blob(chunks, { type: 'application/octet-stream' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url; a.download = localName; a.click();
-          setTimeout(() => URL.revokeObjectURL(url), 10000);
-          const secs = Math.max(0.001, (performance.now() - t0) / 1000);
-          out('\r\x1b[K' + remote + ': 1 file pulled, 0 skipped. ' + (got / 1048576 / secs).toFixed(1) + ' MB/s (' + got + ' bytes in ' + secs.toFixed(3) + 's)\nSaved by the browser as "' + localName + '" in your Downloads folder.\n');
-        } finally { await sync.dispose(); }
-      } else if (sub === 'install') {
-        const flags = args.filter((a) => /^-(r|d|g|t|l|s)$/.test(a));
-        out('\x1b[90m(choose the .apk in the picker)\x1b[0m\n');
-        const files = await pickLocalFiles({ accept: '.apk', signal: ac.signal });
-        if (!files.length) throw new Error('no file selected');
-        const f = files[0];
-        const dest = '/data/local/tmp/' + f.name.replace(/[^\w.\-]/g, '_');
-        const sync = await info.adb.sync();
-        try { await shellPushFile(sync, f, dest, out, ac.signal); } finally { await sync.dispose(); }
-        out('Performing Install\n');
-        try {
-          const res = await adbShellTimed(info.adb, 'pm install ' + flags.join(' ') + ' ' + shQuote(dest) + ' 2>&1', 180000);
-          out(res.trim() + '\n');
-        } finally { try { await info.adb.rm(dest, { force: true }); } catch (_) {} }
-      } else if (sub === 'devices') {
-        out('List of devices attached\n');
-        for (const k of connectedDevices.keys()) out(k + '\tdevice\n');
-      } else {
-        out('adb: "' + (sub || '') + '" is not supported in the web terminal.\nSupported: push, pull, install, devices, shell <cmd>.\nEverything else is a normal device command — type it without the "adb" prefix.\n');
-      }
-    }
+    const r = await runAdbLine(line, makeHostAdbBackend(serial), io, ac.signal);
+    forward = (r && r.forward) || '';
   } catch (err) {
     out('\r\x1b[K\x1b[31madb: ' + String((err && err.message) || err) + '\x1b[0m\n');
   } finally {
     s.busy = false;
     s.abort = null;
-    if (s.pty) shellSend(serial, forward ? forward + '\r' : '\r'); // device prints a fresh prompt (or runs the forwarded command)
+    if (s.pty) shellSend(serial, forward ? forward + '\r' : '\r');
   }
+}
+
+// ---- host: serve a viewer's file transfers + adb commands (fileCtl / fileChunk) ----
+const FILE_MAX_OPS_PER_VIEWER = 4;
+
+function fileSendCtl(op, kind, extra) {
+  try { remoteSession.actions.fileCtl.send({ kind, id: op.id, ...extra }, { target: op.peerId }); } catch (_) {}
+}
+
+function handleFileCtl(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host' || !data || typeof data.id !== 'string') return;
+  if (!remoteSession.fileOps) remoteSession.fileOps = new Map();
+  const op = remoteSession.fileOps.get(data.id);
+  switch (data.kind) {
+    case 'push': return hostPushStart(data, peerId);
+    case 'pull': return hostPullStart(data, peerId);
+    case 'exec': return hostExecRequest(data, peerId);
+    case 'ack':
+      if (op && op.peerId === peerId && op.kind === 'pull') { op.acked = Math.max(op.acked, data.n | 0); op.wake?.(); }
+      return;
+    case 'cancel':
+      if (op && op.peerId === peerId) cancelFileOp(op, 'cancelled by viewer');
+      return;
+  }
+}
+
+function cancelFileOp(op, why) {
+  if (op.closed) return;
+  op.closed = true;
+  op.why = why;
+  op.wake?.();
+  remoteSession?.fileOps?.delete(op.id);
+}
+
+function closeFileOpsWhere(pred, why) {
+  if (!remoteSession?.fileOps) return;
+  for (const op of Array.from(remoteSession.fileOps.values())) if (pred(op)) cancelFileOp(op, why);
+}
+
+function countFileOps(peerId) {
+  let n = 0;
+  for (const o of remoteSession.fileOps.values()) if (o.peerId === peerId) n++;
+  return n;
+}
+
+function hostPushStart(data, peerId) {
+  const { id, serial, dest, name, size, mtime, total } = data;
+  const bad = (error) => { try { remoteSession.actions.fileCtl.send({ kind: 'done', id, ok: false, error }, { target: peerId }); } catch (_) {} };
+  const info = connectedDevices.get(serial);
+  if (!info) return bad('Device not connected');
+  if (typeof dest !== 'string' || !dest.startsWith('/') || dest.includes('\0')) return bad('Bad destination path');
+  if (!Number.isFinite(size) || size < 0 || size > MAX_PUSH_BYTES) return bad('File too large or invalid');
+  if (!Number.isInteger(total) || total < 0 || total !== Math.ceil(size / FILE_CHUNK_BYTES)) return bad('Bad chunk count');
+  if (remoteSession.fileOps.has(id)) return;
+  if (countFileOps(peerId) >= FILE_MAX_OPS_PER_VIEWER) return bad('Too many transfers in progress');
+  const op = { id, peerId, serial, kind: 'push', total, consumed: 0, buf: new Map(), wake: null, closed: false, why: '' };
+  remoteSession.fileOps.set(id, op);
+  debugLogPush(`remote (host): push from peerId=${peerId} -> ${serial}:${dest} (${name}, ${size} bytes)`, 'evt');
+  const stream = new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        if (op.closed) throw new Error(op.why || 'cancelled');
+        if (op.consumed >= op.total) { controller.close(); return; }
+        const chunk = op.buf.get(op.consumed);
+        if (chunk) {
+          op.buf.delete(op.consumed);
+          op.consumed++;
+          fileSendCtl(op, 'ack', { n: op.consumed });
+          controller.enqueue(chunk);
+          return;
+        }
+        await new Promise((r) => { op.wake = r; });
+      }
+    },
+    cancel() { op.closed = true; },
+  });
+  fileSendCtl(op, 'ready', {});
+  (async () => {
+    try {
+      await hostPushStream(info.adb, stream, dest, Number.isFinite(mtime) ? mtime : Math.floor(Date.now() / 1000));
+      fileSendCtl(op, 'done', { ok: true, bytes: size });
+    } catch (err) {
+      fileSendCtl(op, 'done', { ok: false, error: String((err && err.message) || err) });
+    } finally { remoteSession?.fileOps?.delete(id); }
+  })();
+}
+
+function handleFileChunk(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.fileOps || !data) return;
+  const op = remoteSession.fileOps.get(data.id);
+  if (!op || op.kind !== 'push' || op.peerId !== peerId || op.closed) return;
+  const i = data.index;
+  if (!Number.isInteger(i) || i < op.consumed || i >= op.total || i > op.consumed + FILE_WINDOW * 4 || typeof data.data !== 'string') return;
+  if (op.buf.has(i)) return;
+  try { op.buf.set(i, base64ToUint8(data.data)); } catch (_) { return; }
+  op.wake?.();
+}
+
+async function hostPullStart(data, peerId) {
+  const { id, serial, path } = data;
+  const op = { id, peerId, serial, kind: 'pull', acked: 0, sent: 0, wake: null, closed: false, why: '' };
+  const bad = (error) => { try { remoteSession.actions.fileCtl.send({ kind: 'done', id, ok: false, error }, { target: peerId }); } catch (_) {} };
+  const info = connectedDevices.get(serial);
+  if (!info) return bad('Device not connected');
+  if (typeof path !== 'string' || !path.startsWith('/')) return bad('Remote path must be absolute (start with /)');
+  if (remoteSession.fileOps.has(id)) return;
+  if (countFileOps(peerId) >= FILE_MAX_OPS_PER_VIEWER) return bad('Too many transfers in progress');
+  remoteSession.fileOps.set(id, op);
+  debugLogPush(`remote (host): pull by peerId=${peerId} <- ${serial}:${path}`, 'evt');
+  let sync = null;
+  try {
+    sync = await info.adb.sync();
+    if (await sync.isDirectory(path)) throw new Error(path + ': pulling directories is not supported');
+    let size = 0;
+    try { size = Number((await sync.lstat(path)).size || 0); } catch (_) {}
+    fileSendCtl(op, 'pullInfo', { name: path.split('/').filter(Boolean).pop() || 'pulled-file', size });
+    const reader = sync.read(path).getReader();
+    let pending = new Uint8Array(0);
+    const sendChunk = async (bytes) => {
+      const stall = performance.now();
+      while (!op.closed && op.sent - op.acked >= FILE_WINDOW) {
+        if (performance.now() - stall > FILE_STALL_MS) throw new Error('viewer stopped responding');
+        await new Promise((r) => { op.wake = r; setTimeout(r, 1000); });
+      }
+      if (op.closed) throw new Error(op.why || 'cancelled');
+      try { remoteSession.actions.fileChunk.send({ id, index: op.sent++, data: uint8ToBase64(bytes) }, { target: peerId }); } catch (_) {}
+    };
+    for (;;) {
+      if (op.closed) throw new Error(op.why || 'cancelled');
+      const { done, value } = await reader.read();
+      if (value && value.length) {
+        const merged = new Uint8Array(pending.length + value.length);
+        merged.set(pending, 0); merged.set(value, pending.length);
+        pending = merged;
+        while (pending.length >= FILE_CHUNK_BYTES) {
+          await sendChunk(pending.slice(0, FILE_CHUNK_BYTES));
+          pending = pending.slice(FILE_CHUNK_BYTES);
+        }
+      }
+      if (done) break;
+    }
+    if (pending.length) await sendChunk(pending);
+    fileSendCtl(op, 'pullEnd', { total: op.sent });
+  } catch (err) {
+    if (!op.closed) fileSendCtl(op, 'done', { ok: false, error: String((err && err.message) || err) });
+  } finally {
+    try { await sync?.dispose(); } catch (_) {}
+    setTimeout(() => remoteSession?.fileOps?.delete(id), 5000);
+  }
+}
+
+async function hostExecRequest(data, peerId) {
+  const { id, serial, op: name, args } = data;
+  const reply = (extra) => { try { remoteSession.actions.fileCtl.send({ kind: 'execResult', id, ...extra }, { target: peerId }); } catch (_) {} };
+  if (!Array.isArray(args) || args.length > 8) return reply({ ok: false, error: 'Bad arguments' });
+  debugLogPush(`remote (host): adb ${name} ${args.join(' ')} requested by peerId=${peerId} for ${serial}`, 'evt');
+  try { reply({ ok: true, output: String(await hostExec(serial, name, args)) }); }
+  catch (err) { reply({ ok: false, error: String((err && err.message) || err) }); }
+}
+
+// ---- viewer backend: asks the host to do it ----
+function viewerOps() {
+  if (!remoteSession.fileOps) remoteSession.fileOps = new Map();
+  return remoteSession.fileOps;
+}
+
+function viewerCtl(kind, id, extra) {
+  if (!remoteSession?.hostPeerId) throw new Error('Not connected to the host');
+  remoteSession.actions.fileCtl.send({ kind, id, ...extra }, { target: remoteSession.hostPeerId });
+}
+
+function waitOp(op, ms, what) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timed out waiting for the host (' + what + ')')), ms);
+    op.settle = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+  });
+}
+
+function viewerExec(serial, name, args, signal) {
+  const id = crypto.randomUUID();
+  const op = { id, kind: 'exec' };
+  viewerOps().set(id, op);
+  const p = waitOp(op, 60000, name);
+  try { viewerCtl('exec', id, { serial, op: name, args }); } catch (err) { viewerOps().delete(id); return Promise.reject(err); }
+  signal?.addEventListener('abort', () => op.settle?.reject(new Error('interrupted')));
+  return p.finally(() => viewerOps().delete(id));
+}
+
+function makeViewerAdbBackend(serial) {
+  return {
+    devices: () => (remoteSession.mirror.connected || []).map((d) => d.serial),
+    async isDirectory(p) { return (await viewerExec(serial, 'isdir', [p])) === 'yes'; },
+    async push(file, dest, onProgress, signal) {
+      const id = crypto.randomUUID();
+      const total = Math.ceil(file.size / FILE_CHUNK_BYTES);
+      const op = { id, kind: 'push', acked: 0, wake: null, ready: null, done: null };
+      viewerOps().set(id, op);
+      try {
+        const ready = new Promise((resolve, reject) => { op.ready = { resolve, reject }; setTimeout(() => reject(new Error('timed out waiting for the host to accept the file')), 20000); });
+        const done = new Promise((resolve, reject) => { op.done = { resolve, reject }; });
+        done.catch(() => {});
+        ready.catch(() => {});
+        viewerCtl('push', id, { serial, dest, name: file.name, size: file.size, mtime: Math.floor(file.lastModified / 1000), total });
+        await ready;
+        let sent = 0, last = 0;
+        while (sent < total) {
+          if (signal.aborted) { try { viewerCtl('cancel', id, {}); } catch (_) {} throw new Error('interrupted'); }
+          const stall = performance.now();
+          while (sent - op.acked >= FILE_WINDOW) {
+            if (op.failed) throw op.failed;
+            if (signal.aborted) { try { viewerCtl('cancel', id, {}); } catch (_) {} throw new Error('interrupted'); }
+            if (performance.now() - stall > FILE_STALL_MS) throw new Error('timed out — the host stopped acknowledging data');
+            await new Promise((r) => { op.wake = r; setTimeout(r, 500); });
+          }
+          if (op.failed) throw op.failed;
+          const bytes = new Uint8Array(await file.slice(sent * FILE_CHUNK_BYTES, (sent + 1) * FILE_CHUNK_BYTES).arrayBuffer());
+          remoteSession.actions.fileChunk.send({ id, index: sent, data: uint8ToBase64(bytes) }, { target: remoteSession.hostPeerId });
+          sent++;
+          const now = performance.now();
+          if (now - last > 120) { last = now; onProgress(Math.min(op.acked * FILE_CHUNK_BYTES, file.size), file.size); }
+        }
+        const t = setTimeout(() => op.done.reject(new Error('timed out waiting for the host to finish writing')), 120000);
+        const onAbort = () => { try { viewerCtl('cancel', id, {}); } catch (_) {} op.done.reject(new Error('interrupted')); };
+        signal.addEventListener('abort', onAbort);
+        try { await done; } finally { clearTimeout(t); signal.removeEventListener('abort', onAbort); }
+      } finally { viewerOps().delete(id); }
+    },
+    async pull(path, onProgress, signal) {
+      const id = crypto.randomUUID();
+      const op = { id, kind: 'pull', info: null, parts: new Map(), next: 0, total: null, settle: null, onProgress, lastActivity: performance.now() };
+      viewerOps().set(id, op);
+      try {
+        const finished = new Promise((resolve, reject) => { op.settle = { resolve, reject }; });
+        finished.catch(() => {});
+        viewerCtl('pull', id, { serial, path });
+        signal.addEventListener('abort', () => { try { viewerCtl('cancel', id, {}); } catch (_) {} op.settle.reject(new Error('interrupted')); });
+        op.stallTimer = setInterval(() => {
+          if (performance.now() - op.lastActivity > FILE_STALL_MS) op.settle.reject(new Error('timed out waiting for the host'));
+        }, 2000);
+        return await finished;
+      } finally { clearInterval(op.stallTimer); viewerOps().delete(id); }
+    },
+    exec: (op, args, signal) => viewerExec(serial, op, args, signal),
+  };
+}
+
+function viewerPullTryFinish(op) {
+  if (op.total === null || op.next < op.total || !op.info) return;
+  const blob = new Blob(Array.from({ length: op.total }, (_, i) => op.parts.get(i)), { type: 'application/octet-stream' });
+  op.settle.resolve({ name: (op.info && op.info.name) || 'pulled-file', blob, size: blob.size });
+}
+
+function handleViewerFileCtl(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data || !remoteSession.fileOps) return;
+  const op = remoteSession.fileOps.get(data.id);
+  if (!op) return;
+  op.lastActivity = performance.now();
+  switch (data.kind) {
+    case 'ready': op.ready?.resolve(); break;
+    case 'ack': op.acked = Math.max(op.acked || 0, data.n | 0); op.wake?.(); break;
+    case 'done':
+      if (data.ok) { op.done?.resolve(); }
+      else {
+        const err = new Error(data.error || 'transfer failed');
+        op.failed = err;
+        op.ready?.reject(err); op.done?.reject(err); op.settle?.reject(err); op.wake?.();
+      }
+      break;
+    case 'pullInfo': op.info = { name: data.name, size: data.size }; viewerPullTryFinish(op); break;
+    case 'pullEnd': op.total = data.total | 0; viewerPullTryFinish(op); break;
+    case 'execResult':
+      if (data.ok) op.settle?.resolve(data.output || ''); else op.settle?.reject(new Error(data.error || 'command failed'));
+      break;
+  }
+}
+
+function handleViewerFileChunk(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data || !remoteSession.fileOps) return;
+  const op = remoteSession.fileOps.get(data.id);
+  if (!op || op.kind !== 'pull' || !Number.isInteger(data.index) || typeof data.data !== 'string') return;
+  op.lastActivity = performance.now();
+  if (data.index < op.next || op.parts.has(data.index)) return;
+  try { op.parts.set(data.index, base64ToUint8(data.data)); } catch (_) { return; }
+  while (op.parts.has(op.next)) op.next++;
+  let bytes = 0;
+  for (const p of op.parts.values()) bytes += p.length;
+  try { remoteSession.actions.fileCtl.send({ kind: 'ack', id: op.id, n: op.next }, { target: remoteSession.hostPeerId }); } catch (_) {}
+  op.onProgress?.(bytes, (op.info && op.info.size) || bytes);
+  viewerPullTryFinish(op);
+}
+
+// ---- viewer terminal glue ----
+async function viewerRunAdb(s, line, opts = {}) {
+  if (!s.sessionId) return;
+  s.busy = true;
+  const ac = new AbortController();
+  s.abort = ac;
+  const out = (t) => s.term.write(String(t).replace(/\r?\n/g, '\r\n'));
+  out('\r\n');
+  const io = {
+    out,
+    echo: (l) => { if (opts.noWipe) out(l + '\n'); }, // typed lines are already visible on the device's own prompt
+    pick: opts.pick || ((o) => pickLocalFiles({ ...o, signal: ac.signal })),
+  };
+  let forward = '';
+  try {
+    const r = await runAdbLine(line, makeViewerAdbBackend(s.serial), io, ac.signal);
+    forward = (r && r.forward) || '';
+  } catch (err) {
+    out('\r\x1b[K\x1b[31madb: ' + String((err && err.message) || err) + '\x1b[0m\n');
+  } finally {
+    s.busy = false;
+    s.abort = null;
+    // A typed line is still sitting in the remote shell's buffer: ^C discards it and prints
+    // a fresh prompt. A button-started command has nothing pending, so a plain Enter does.
+    if (s.sessionId) viewerTermSend(s, forward ? '\x03' + forward + '\r' : (opts.noWipe ? '\r' : '\x03'));
+  }
+}
+
+// ---- Push / Pull / adb-menu controls (both Shell panels) ----
+function shellCtlTarget() {
+  if (isViewerMode()) {
+    const s = remoteSession?.termBySerial?.[remoteSession.mirror.activeSerial];
+    if (!s || !s.sessionId) { setStatus('Open the shell first (select a device)', 'warn'); return null; }
+    if (s.busy) { setStatus('Another adb command is still running', 'warn'); return null; }
+    return { run: (line, opts) => viewerRunAdb(s, line, { noWipe: true, ...opts }) };
+  }
+  const serial = activeSerial;
+  const s = serial && shellSessions.get(serial);
+  if (!s || !s.pty) { setStatus('Open the shell first (Shell tab)', 'warn'); return null; }
+  if (isShellMasked(serial)) { setStatus('The shell is locked while the device is under remote control', 'warn'); return null; }
+  if (s.busy) { setStatus('Another adb command is still running', 'warn'); return null; }
+  return { run: (line, opts) => runAdbCommandInTerminal(serial, line, { noWipe: true, ...opts }) };
+}
+
+function quoteWord(w) { return /[\s"']/.test(w) ? '"' + w.replace(/"/g, '\\"') + '"' : w; }
+
+function showShellFileDialog(kind) {
+  if (!shellCtlTarget()) return;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.style.zIndex = '1001';
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  box.style.minWidth = '380px';
+  const push = kind === 'push';
+  const last = (() => { try { return localStorage.getItem(push ? 'wai_push_dest' : 'wai_pull_src') || ''; } catch (_) { return ''; } })();
+  box.innerHTML =
+    '<h3 style="margin:0 0 10px;font-size:18px;">' + (push ? 'Push file(s) to the device' : 'Pull a file from the device') + '</h3>' +
+    '<label style="font-size:13px;color:var(--muted);display:block;margin-bottom:6px;">' + (push ? 'Destination on the device (a folder ends with /)' : 'File path on the device') + '</label>' +
+    '<input id="shell-file-path" type="text" spellcheck="false" autocomplete="off" style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-family:monospace;" value="' + esc(last || (push ? '/sdcard/Download/' : '/sdcard/')) + '">' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">' +
+    '<button class="btn btn-sm" id="shell-file-cancel">Cancel</button>' +
+    '<button class="btn" id="shell-file-go">' + (push ? 'Choose file(s) &amp; push' : 'Pull') + '</button></div>';
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+  const input = document.getElementById('shell-file-path');
+  input.focus(); input.select();
+  const close = () => overlay.remove();
+  const go = async () => {
+    const path = input.value.trim();
+    if (!path.startsWith('/')) { input.style.borderColor = 'var(--red)'; return; }
+    try { localStorage.setItem(push ? 'wai_push_dest' : 'wai_pull_src', path); } catch (_) {}
+    close();
+    const target = shellCtlTarget();
+    if (!target) return;
+    if (push) {
+      // Opened straight from this click, so the browser allows the picker.
+      const files = await pickLocalFiles({ multiple: true });
+      if (!files.length) return;
+      target.run('adb push ' + files.map((f) => quoteWord(f.name)).join(' ') + ' ' + quoteWord(path), { pick: async () => files });
+    } else {
+      target.run('adb pull ' + quoteWord(path));
+    }
+  };
+  document.getElementById('shell-file-go').onclick = go;
+  document.getElementById('shell-file-cancel').onclick = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  input.onkeydown = (e) => { if (e.key === 'Enter') go(); else if (e.key === 'Escape') close(); };
+}
+
+function shellPushDialog() { showShellFileDialog('push'); }
+function shellPullDialog() { showShellFileDialog('pull'); }
+
+function shellAdbMenu(sel) {
+  const cmd = sel.value;
+  sel.value = '';
+  if (!cmd) return;
+  if (/^reboot/.test(cmd) && !confirm('Run "adb ' + cmd + '" on the device?')) return;
+  const target = shellCtlTarget();
+  if (target) target.run('adb ' + cmd);
 }
 
 // --- Remote terminal: host side (serves a viewer's interactive terminal) ---
@@ -6054,18 +6554,13 @@ function openViewerTermSession(s) {
 }
 
 function viewerTermInput(s, data) {
+  if (s.busy) { if (data === '\x03') { try { s.abort?.abort(); } catch (_) {} } return; }
   if (!s.sessionId) {
     if (s.ended && data.includes('\r')) openViewerTermSession(s);
     return;
   }
   const adbLine = trackTypedLine(s, data);
-  if (adbLine) {
-    // Wipe the typed text from the device's own line buffer, then explain.
-    viewerTermSend(s, '\x15');
-    s.term.write('\r\n\x1b[33madb push/pull/install are not supported in a remote terminal yet.\x1b[0m\r\n');
-    setTimeout(() => viewerTermSend(s, '\r'), 50);
-    return;
-  }
+  if (adbLine) { viewerRunAdb(s, adbLine, {}); return; }
   viewerTermSend(s, data);
 }
 
@@ -6657,6 +7152,9 @@ window.requestLongScreenshot = requestLongScreenshot;
 window.clearShell = clearShell;
 window.restartShell = restartShell;
 window.restartViewerShell = restartViewerShell;
+window.shellPushDialog = shellPushDialog;
+window.shellPullDialog = shellPullDialog;
+window.shellAdbMenu = shellAdbMenu;
 window.toggleHostShellMask = toggleHostShellMask;
 window.refreshRKP = refreshRKP;
 
