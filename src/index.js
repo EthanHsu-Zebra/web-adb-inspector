@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.45.0';
+const APP_VERSION = '1.46.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -151,7 +151,7 @@ function setDebugFilter(q) {
   updateDebugCount();
 }
 const DEBUG_PRESETS = {
-  video: 'video stats|video gap|late/duplicate|decoder rejected|video config|video size|keyframe|uplink backlog|scrcpy',
+  video: 'scrcpy|video|decoder',
   problems: '[WARN]|[ERR]',
   remote: 'remote (host)|remote (viewer)',
 };
@@ -1667,8 +1667,6 @@ function createFallbackChannel(roomId, password, sessionId, label, relayToken) {
   let ws = null, ready = false, closed = false;
   const outbox = [];
   let onEnvelope = () => {};
-  let sendChain = Promise.resolve();
-  let recvChain = Promise.resolve();
 
   function flush() {
     while (ready && outbox.length) {
@@ -1687,18 +1685,15 @@ function createFallbackChannel(roomId, password, sessionId, label, relayToken) {
       try { ws.send(JSON.stringify({ type: 'subscribe', topic })); } catch (_) {}
       flush();
     };
-    // Decrypt concurrently but DELIVER strictly in arrival order, so a small message can never
-    // be handed over ahead of a big one that arrived before it (video relies on order).
-    ws.onmessage = (e) => {
-      let msg;
-      try { msg = JSON.parse(e.data); } catch (_) { return; }
-      if (msg.topic !== topic || !msg.payload) return;
-      const decrypted = (async () => decryptFromFallback(await keyPromise, msg.payload))();
-      decrypted.catch(() => {});
-      recvChain = recvChain.then(() => decrypted).then((envelope) => {
+    ws.onmessage = async (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.topic !== topic || !msg.payload) return;
+        const key = await keyPromise;
+        const envelope = await decryptFromFallback(key, msg.payload);
         if (envelope.from === sessionId) return;
         onEnvelope(envelope);
-      }).catch(() => {});
+      } catch (_) {}
     };
     ws.onclose = () => { ready = false; if (!closed) setTimeout(connect, 3000); };
     ws.onerror = () => {};
@@ -1706,20 +1701,15 @@ function createFallbackChannel(roomId, password, sessionId, label, relayToken) {
   connect();
 
   return {
-    // Encrypt concurrently but PUBLISH strictly in call order (see the receive side).
-    send: (envelope) => {
-      const prepared = (async () => {
-        const payload = await encryptForFallback(await keyPromise, envelope);
-        return JSON.stringify({ type: 'publish', topic, payload });
-      })();
-      prepared.catch(() => {});
-      sendChain = sendChain.then(() => prepared).then((msg) => {
+    send: async (envelope) => {
+      try {
+        const key = await keyPromise;
+        const payload = await encryptForFallback(key, envelope);
+        const msg = JSON.stringify({ type: 'publish', topic, payload });
         if (ready) { try { ws.send(msg); return; } catch (_) {} }
         outbox.push(msg);
-      }).catch(() => {});
-      return sendChain;
+      } catch (_) {}
     },
-    bufferedAmount: () => (ws ? ws.bufferedAmount : 0),
     onMessage: (handler) => { onEnvelope = handler; },
     close: () => { closed = true; try { ws && ws.close(); } catch (_) {} },
   };
@@ -1789,7 +1779,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat', 'videoResync', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1929,7 +1919,6 @@ async function startShareSessionWithToken(relayToken, tokenName) {
   actions.pathComplete.onMessage = (data, ctx) => handlePathCompleteRequest(data, ctx.peerId);
   actions.controlRequest.onMessage = (data, ctx) => handleControlRequest(data, ctx.peerId);
   actions.controlRelease.onMessage = (data, ctx) => handleControlRelease(data, ctx.peerId);
-  actions.videoResync.onMessage = (data, ctx) => handleVideoResync(data, ctx.peerId);
   actions.termOpen.onMessage = (data, ctx) => handleTermOpen(data, ctx.peerId);
   actions.termData.onMessage = (data, ctx) => handleTermData(data, ctx.peerId);
   actions.termResize.onMessage = (data, ctx) => handleTermResize(data, ctx.peerId);
@@ -2570,24 +2559,9 @@ async function startScrcpySession(peerId, serial, grantId, qualityKey) {
     debugLogPush(`remote (host): scrcpy H.264 stream started for ${serial} (${entry.scrcpyVideoWidth}x${entry.scrcpyVideoHeight}, mode=${preset.label})`, 'ok');
 
     const reader = videoStream.stream.getReader();
-    let lastBacklogLog = 0;
-    let hw = { start: performance.now(), pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
     while (true) {
       const { done, value: packet } = await reader.read();
       if (done || !isCurrent()) break;
-      const nowMs = performance.now();
-      hw.pkts++; hw.bytes += packet.data.length; if (packet.keyframe) hw.keys++; if (packet.data.length > hw.maxPkt) hw.maxPkt = packet.data.length;
-      if (nowMs - hw.start >= 10000) {
-        const secs = (nowMs - hw.start) / 1000;
-        const cs = remoteSession?.controlBySerial?.get(serial);
-        debugLogPush(`remote (host): video stats ${serial}: ${(hw.pkts / secs).toFixed(1)} pkt/s, ${Math.round(hw.bytes * 8 / secs / 1000)} kbps, keyframes=${hw.keys}, max packet ${Math.round(hw.maxPkt / 1024)} KB, lastSeq=${cs ? cs.seq : '?'}, source ${videoStream.width || cs?.scrcpyVideoWidth || '?'}x${videoStream.height || cs?.scrcpyVideoHeight || '?'}, preset=${preset.label} (${preset.maxSize}px, ${preset.maxFps}fps, ${Math.round(preset.videoBitRate / 1000)} kbps target)`, 'evt');
-        hw = { start: nowMs, pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
-      }
-      if (nowMs - lastBacklogLog > 3000) {
-        lastBacklogLog = nowMs;
-        const backlog = remoteSession?.actions?._fallback?.bufferedAmount?.() || 0;
-        if (backlog > 512 * 1024) debugLogPush(`remote (host): relay uplink backlog ${Math.round(backlog / 1024)} KB for ${serial} — the viewer will lag (lower the quality preset if this repeats)`, 'warn');
-      }
       const cur = remoteSession?.controlBySerial?.get(serial);
       cur.seq++;
       const w = videoStream.width || cur.scrcpyVideoWidth || 0;
@@ -4060,7 +4034,7 @@ function handleControlResponse(data) {
     lastFrameW: 0, lastFrameH: 0, lastJpeg: null, orientation: null,
     useScrcpy: !!data.scrcpy && WebCodecsVideoDecoder.isSupported,
     decoder: null, decoderWriter: null, decoderConfigured: false,
-    streamGen: null, audioStreamGen: null, awaitKeyframe: false, lastResyncAt: 0,
+    streamGen: null, audioStreamGen: null,
     audioMuted: false, audioDecoder: null, audioCtx: null, nextAudioTime: 0,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
@@ -4086,36 +4060,6 @@ function handleScreenFrame(data) {
   }
 }
 
-// Rate-limited viewer-side video diagnostics for the Debug console (running totals appended).
-function videoDiag(entry, serial, text) {
-  const now = performance.now();
-  if (entry.lastDiagAt && now - entry.lastDiagAt < 400) return;
-  entry.lastDiagAt = now;
-  const v = entry.vstats || {};
-  debugLogPush(`remote (viewer): ${text} [${serial}: pkts=${v.pkts} gaps=${v.gaps} lost=${v.lost} late=${v.late} decErr=${v.decodeErrors} resyncs=${v.resyncs}]`, 'warn');
-}
-
-function requestVideoResync(serial, entry) {
-  const now = performance.now();
-  if (entry.lastResyncAt && now - entry.lastResyncAt < 2000) return;
-  entry.lastResyncAt = now;
-  if (entry.vstats) entry.vstats.resyncs++;
-  try { remoteSession.actions.videoResync.send({ serial, grantId: entry.grantId }, { target: remoteSession.hostPeerId }); } catch (_) {}
-}
-
-// Host side of the above: restart the encoder so the next packets are config + keyframe.
-function handleVideoResync(data, peerId) {
-  if (!remoteSession || remoteSession.role !== 'host') return;
-  const { serial, grantId } = data || {};
-  const entry = remoteSession.controlBySerial.get(serial);
-  if (!entry || entry.peerId !== peerId || entry.grantId !== grantId) return;
-  const now = performance.now();
-  if (entry.lastResyncAt && now - entry.lastResyncAt < 1000) return;
-  entry.lastResyncAt = now;
-  try { entry.scrcpy?.controller?.resetVideo()?.catch(() => {}); } catch (_) {}
-  debugLogPush(`remote (host): viewer requested a fresh video keyframe for ${serial}`, 'evt');
-}
-
 function handleScrcpyVideo(data) {
   if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
   const { serial } = data;
@@ -4136,45 +4080,11 @@ function handleScrcpyVideo(data) {
     entry.lastAppliedSeq = -1;
   }
 
-  if (typeof data.seq !== 'number') return;
-  const vs = entry.vstats || (entry.vstats = { pkts: 0, gaps: 0, lost: 0, late: 0, decodeErrors: 0, resyncs: 0 });
-  if (data.seq <= entry.lastAppliedSeq) {
-    // Late or repeated packet: feeding it would corrupt the decoder, so it's ignored — but
-    // counted and logged, because out-of-order delivery is exactly what ghosting looks like.
-    if (entry.lastAppliedSeq - data.seq < 200) { vs.late++; videoDiag(entry, serial, `late/duplicate video packet seq=${data.seq} (already at ${entry.lastAppliedSeq})`); }
-    return;
-  }
-  // A hole in the sequence means packets were truly lost: every delta frame after it
-  // references data the decoder never saw, which paints the shifted/ghosted picture until
-  // the encoder's next keyframe (seconds away). Stop feeding it deltas and ask the host for
-  // a fresh keyframe right now.
-  if (entry.lastAppliedSeq >= 0 && data.seq > entry.lastAppliedSeq + 1 && data.type !== 'configuration') {
-    const lost = data.seq - entry.lastAppliedSeq - 1;
-    vs.gaps++; vs.lost += lost;
-    videoDiag(entry, serial, `video gap: expected seq ${entry.lastAppliedSeq + 1}, got ${data.seq} (${lost} packet(s) lost) — waiting for a keyframe`);
-    entry.awaitKeyframe = true;
-    requestVideoResync(serial, entry);
-  }
+  if (typeof data.seq !== 'number' || data.seq <= entry.lastAppliedSeq) return;
   entry.lastAppliedSeq = data.seq;
-  vs.pkts++;
-  const approxBytes = Math.floor((data.data ? data.data.length : 0) * 0.75);
-  vs.win = vs.win || { start: performance.now(), pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
-  vs.win.pkts++; vs.win.bytes += approxBytes; if (data.keyframe) vs.win.keys++; if (approxBytes > vs.win.maxPkt) vs.win.maxPkt = approxBytes;
-  if (data.type === 'configuration') debugLogPush(`remote (viewer): video config packet received for ${serial} (${approxBytes} B, seq=${data.seq}, ${data.w || '?'}x${data.h || '?'})`, 'evt');
-  const winMs = performance.now() - vs.win.start;
-  if (winMs >= 10000) {
-    const cv = document.getElementById('control-screen-canvas');
-    const secs = winMs / 1000;
-    debugLogPush(`remote (viewer): video stats ${serial}: ${(vs.win.pkts / secs).toFixed(1)} pkt/s, ${Math.round(vs.win.bytes * 8 / secs / 1000)} kbps, keyframes=${vs.win.keys}, max packet ${Math.round(vs.win.maxPkt / 1024)} KB, lastSeq=${data.seq}, stream ${data.w || '?'}x${data.h || '?'}, canvas ${cv ? cv.width + 'x' + cv.height + ' shown at ' + cv.clientWidth + 'x' + cv.clientHeight : 'n/a'}, totals: gaps=${vs.gaps} lost=${vs.lost} late=${vs.late} decErr=${vs.decodeErrors} resyncs=${vs.resyncs}`, 'evt');
-    vs.win = null;
-  }
   if (data.w) entry.lastFrameW = data.w;
   if (data.h) entry.lastFrameH = data.h;
   entry.useScrcpy = true;
-  if (entry.awaitKeyframe) {
-    if (data.type === 'data' && data.keyframe) entry.awaitKeyframe = false;
-    else { requestVideoResync(serial, entry); if (data.type !== 'configuration') return; }
-  }
 
   // Never feed a delta/data frame to an unconfigured decoder — wait for configuration packet first.
   if (!entry.decoderConfigured && data.type !== 'configuration') return;
@@ -4188,7 +4098,6 @@ function handleScrcpyVideo(data) {
       entry.decoder.sizeChanged(({ width, height }) => {
         if (width) entry.lastFrameW = width;
         if (height) entry.lastFrameH = height;
-        debugLogPush(`remote (viewer): video size changed for ${serial}: ${width}x${height}`, 'evt');
       });
       entry.decoderWriter = entry.decoder.writable.getWriter();
     } catch (err) {
@@ -4210,18 +4119,7 @@ function handleScrcpyVideo(data) {
       ? { type: 'configuration', data: bytes }
       : { type: 'data', keyframe: !!data.keyframe, pts: data.pts != null ? BigInt(data.pts) : undefined, data: bytes };
     if (data.type === 'configuration') entry.decoderConfigured = true;
-    entry.decoderWriter.write(packet).catch((err) => {
-      // The decoder rejected a packet (it was swallowed before): its picture state is now
-      // unreliable and its writer is dead. Tear it down; the resync below makes the host send
-      // a fresh configuration + keyframe, which rebuilds it cleanly.
-      if (entry.decoderWriter == null) return;
-      vs.decodeErrors++;
-      videoDiag(entry, serial, `decoder rejected a packet (${(err && err.message) || err}) — rebuilding the decoder and requesting a keyframe`);
-      try { entry.decoder?.dispose?.(); } catch (_) {}
-      entry.decoder = null; entry.decoderWriter = null; entry.decoderConfigured = false;
-      entry.awaitKeyframe = true;
-      requestVideoResync(serial, entry);
-    });
+    entry.decoderWriter.write(packet).catch(() => {});
   } catch (_) {}
 }
 
