@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.40.0';
+const APP_VERSION = '1.41.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -91,7 +91,7 @@ function isViewerMode() { return !!(remoteSession && remoteSession.role === 'vie
 // host:   { role:'host', room, roomId, password, viewers:Map<peerId,lastSeenAt>,
 //           actions:{hello,devicePush,cmdRequest,cmdResponse,bye} }
 // viewer: { role:'viewer', room, roomId, password, hostPeerId:null,
-//           actions:{...}, pendingRequests:Map<requestId,{cmd}>,
+//           actions:{...}, termBySerial:{serial->terminal},
 //           mirror:{ activeSerial:null, connected:[], available:[] } }
 
 // --- Debug Console ---
@@ -1724,7 +1724,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat', 'shellMask']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'shellMask', 'termOpen', 'termData', 'termResize', 'termClose']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1865,6 +1865,10 @@ async function startShareSessionWithToken(relayToken, tokenName) {
   actions.controlRequest.onMessage = (data, ctx) => handleControlRequest(data, ctx.peerId);
   actions.controlRelease.onMessage = (data, ctx) => handleControlRelease(data, ctx.peerId);
   actions.shellMask.onMessage = (data, ctx) => handleShellMask(data, ctx.peerId);
+  actions.termOpen.onMessage = (data, ctx) => handleTermOpen(data, ctx.peerId);
+  actions.termData.onMessage = (data, ctx) => handleTermData(data, ctx.peerId);
+  actions.termResize.onMessage = (data, ctx) => handleTermResize(data, ctx.peerId);
+  actions.termClose.onMessage = (data, ctx) => handleTermClose(data, ctx.peerId);
   actions.inputEvent.onMessage = (data, ctx) => handleInputEvent(data, ctx.peerId);
   actions.apkTransferStart.onMessage = (data, ctx) => handleApkTransferStart(data, ctx.peerId);
   actions.apkTransferChunk.onMessage = (data, ctx) => handleApkTransferChunk(data, ctx.peerId);
@@ -1930,6 +1934,7 @@ async function stopShareSession() {
   if (!remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.viewerPruneInterval) clearInterval(remoteSession.viewerPruneInterval);
   try { remoteSession.actions.bye.send({ reason: 'host_stopped' }); } catch (_) {}
+  closeTermSessionsWhere(() => true, 'Host stopped sharing', false);
   await new Promise((res) => setTimeout(res, 200));
   await revokeViewerTicket(remoteSession.relayToken, remoteSession.viewerTicket);
   try { remoteSession.actions._fallback.close(); } catch (_) {}
@@ -2160,6 +2165,7 @@ function handlePeerLeaveHost(peerId) {
   // sessionId-keyed entry, instead of leaving that half behind until it goes stale.
   const alias = remoteSession.peerAliases.get(peerId);
   if (alias) { remoteSession.viewers.delete(alias); remoteSession.peerAliases.delete(peerId); }
+  closeTermSessionsWhere((t) => t.peerId === peerId || (alias && t.peerId === alias), 'viewer left', false);
   // They're already gone — no point sending controlRevoked, just clean up locally.
   let hadControl = false;
   for (const [serial, entry] of Array.from(remoteSession.controlBySerial)) {
@@ -2768,6 +2774,7 @@ async function handleInputEvent(data, peerId) {
 // matter which of the six independent disconnect paths triggered the removal.
 function notifyDeviceRemoved(serial) {
   disposeShellSession(serial);
+  closeTermSessionsWhere((t) => t.serial === serial, 'Device disconnected', true);
   if (!remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.controlBySerial.has(serial)) stopControlSession(serial, 'device disconnected');
   const before = remoteSession.controlRequestQueue.length;
@@ -3623,8 +3630,6 @@ function joinAsViewer(roomId, password, relayToken) {
   const actions = makeRemoteActions(roomId, password, 'viewer', relayToken);
   remoteSession = {
     role: 'viewer', room: null, roomId, password, hostPeerId: null, actions,
-    pendingRequests: new Map(),
-    pendingCompletions: new Map(),
     mirror: { activeSerial: null, connected: [], available: [], shellBySerial: {} },
     controlBySerial: {}, // serial -> {active, grantId, lastAppliedSeq, inputSeq, lastFrameW, lastFrameH, lastJpeg}
   };
@@ -3644,24 +3649,19 @@ function joinAsViewer(roomId, password, relayToken) {
       remoteSession.hostPeerId = ctx.peerId;
       debugLogPush(`remote (viewer): identified host via devicePush: peerId=${ctx.peerId}`, 'ok');
       setViewerStatus('Connected to host', 'ok');
-      const input = document.getElementById('viewer-shell-input');
-      if (input) input.disabled = false;
     } else if (ctx.peerId !== remoteSession.hostPeerId) {
       debugLogPush(`remote (viewer): ignored devicePush from non-host peerId=${ctx.peerId}`, 'warn');
       return;
     }
     renderMirrorDeviceList(data);
   };
-  actions.cmdResponse.onMessage = (data, ctx) => {
+  actions.termData.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
-    debugLogPush(`remote (viewer): cmdResponse received requestId=${data && data.requestId}`, 'evt');
-    handleCmdResponse(data);
+    handleViewerTermData(data);
   };
-  actions.pathCompleteResult.onMessage = (data, ctx) => {
+  actions.termClose.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
-    const { requestId, ok, entries } = data || {};
-    const cb = remoteSession.pendingCompletions?.get(requestId);
-    if (cb) { remoteSession.pendingCompletions.delete(requestId); cb(ok ? (entries || []) : []); }
+    handleViewerTermClose(data);
   };
   actions.tabDataPush.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) {
@@ -3773,23 +3773,8 @@ function setViewerStatus(text, type) {
 
 function showHostDisconnectedBanner() {
   setViewerStatus('Host disconnected', 'err');
-  const input = document.getElementById('viewer-shell-input');
-  if (input) input.disabled = true;
+  markAllViewerTermsEnded('host disconnected');
   if (remoteSession?.heartbeatInterval) clearInterval(remoteSession.heartbeatInterval);
-}
-
-// Each device gets its own persisted shell console (mirrors dataCache.shellBySerial
-// on the host side). Swaps the visible #viewer-shell-output content when the
-// active target changes, so switching devices never shows/appends to the wrong console.
-function switchMirrorShellOutput(oldSerial, newSerial) {
-  if (oldSerial === newSerial) return;
-  const output = document.getElementById('viewer-shell-output');
-  if (!output) return;
-  if (!remoteSession.mirror.shellBySerial) remoteSession.mirror.shellBySerial = {};
-  if (oldSerial) remoteSession.mirror.shellBySerial[oldSerial] = output.textContent;
-  output.textContent = newSerial ? (remoteSession.mirror.shellBySerial[newSerial] || '') : '';
-  const term = document.getElementById('viewer-shell-console');
-  if (term) term.scrollTop = term.scrollHeight;
 }
 
 // Maps a broadcast tab key to the DOM element it should be dropped into — the exact
@@ -3827,7 +3812,7 @@ function handleTabDataPush(data) {
 
 // Called whenever the mirrored active device changes — refreshes every data tab from
 // whatever's cached for that serial (empty/placeholder if the host hasn't sent
-// anything for it yet), the same way switchMirrorShellOutput() does for the console.
+// anything for it yet).
 function applyMirroredTabsForSerial(serial) {
   const cached = (serial && remoteSession.mirror.tabHtml?.[serial]) || {};
   debugLogPush(`applyMirroredTabsForSerial(${serial}): cached tabs=[${Object.keys(cached).join(', ')}] out of known=[${Object.keys(mirroredTabElementIds()).join(', ')}]`, 'evt');
@@ -4514,11 +4499,11 @@ function setupControlScreenInput() {
 function setMirrorActiveSerial(serial) {
   remoteSession.mirror.activeSerial = serial;
   renderControlTab();
+  showViewerShell();
 }
 
 function selectMirrorDevice(serial) {
   if (!remoteSession || remoteSession.role !== 'viewer' || serial === remoteSession.mirror.activeSerial) return;
-  switchMirrorShellOutput(remoteSession.mirror.activeSerial, serial);
   setMirrorActiveSerial(serial);
   renderMirrorDeviceList({ activeSerial: serial, connected: remoteSession.mirror.connected, available: remoteSession.mirror.available });
 }
@@ -4529,10 +4514,8 @@ function renderMirrorDeviceList(snapshot) {
   remoteSession.mirror.available = snapshot.available || [];
   if (!remoteSession.mirror.activeSerial || !remoteSession.mirror.connected.some(d => d.serial === remoteSession.mirror.activeSerial)) {
     const fallback = snapshot.activeSerial || (remoteSession.mirror.connected[0] && remoteSession.mirror.connected[0].serial) || null;
-    if (fallback !== remoteSession.mirror.activeSerial) switchMirrorShellOutput(remoteSession.mirror.activeSerial, fallback);
     setMirrorActiveSerial(fallback);
   }
-  updateViewerCwdLabel();
   updateViewerDeviceHeader();
   applyMirroredTabsForSerial(remoteSession.mirror.activeSerial);
   const list = document.getElementById('device-list');
@@ -5488,14 +5471,7 @@ function renderRKPTable(rows) {
 const shellSessions = new Map(); // serial -> {term, fit, container, pty, writer, starting, lineBuf, tainted, busy, abort}
 const SHELL_ENCODER = new TextEncoder();
 
-function getShellSession(serial) {
-  let s = shellSessions.get(serial);
-  if (s) return s;
-  const stack = document.getElementById('shell-term-stack');
-  if (!stack) return null;
-  const container = document.createElement('div');
-  container.className = 'shell-term-host active';
-  stack.appendChild(container);
+function newXterm(container) {
   const term = new Terminal({
     cursorBlink: true,
     scrollback: 5000,
@@ -5506,9 +5482,6 @@ function getShellSession(serial) {
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(container);
-  s = { serial, term, fit, container, pty: null, writer: null, starting: false, lineBuf: '', tainted: false, busy: false, abort: null };
-  term.onData((d) => handleShellData(serial, d));
-  term.onResize(({ rows, cols }) => { try { s.pty?.resize(rows, cols); } catch (_) {} });
   // Ctrl+C copies when text is selected (like PuTTY/Windows Terminal); otherwise it goes
   // through to the device as a real interrupt.
   term.attachCustomKeyEventHandler((ev) => {
@@ -5519,6 +5492,21 @@ function getShellSession(serial) {
     }
     return true;
   });
+  return { term, fit };
+}
+
+function getShellSession(serial) {
+  let s = shellSessions.get(serial);
+  if (s) return s;
+  const stack = document.getElementById('shell-term-stack');
+  if (!stack) return null;
+  const container = document.createElement('div');
+  container.className = 'shell-term-host active';
+  stack.appendChild(container);
+  const { term, fit } = newXterm(container);
+  s = { serial, term, fit, container, pty: null, writer: null, starting: false, lineBuf: '', tainted: false, busy: false, abort: null };
+  term.onData((d) => handleShellData(serial, d));
+  term.onResize(({ rows, cols }) => { try { s.pty?.resize(rows, cols); } catch (_) {} });
   shellSessions.set(serial, s);
   return s;
 }
@@ -5681,26 +5669,27 @@ function updateHostShellMaskButton(entry) {
 // line. To spot `adb push ...` we mirror what the user types locally; anything that makes
 // the mirror unreliable (arrow keys/history, Tab-completion, other control keys, pasted
 // newlines) marks the line "tainted" and it's just sent through untouched.
+function trackTypedLine(s, data) {
+  if (data === '\r') {
+    const line = s.lineBuf.trim();
+    const intercept = !s.tainted && /^adb(\s|$)/.test(line);
+    s.lineBuf = ''; s.tainted = false;
+    return intercept ? line : null;
+  }
+  if (data === '\x7f') s.lineBuf = s.lineBuf.slice(0, -1);
+  else if (data === '\x03' || data === '\x15' || data === '\x04') { s.lineBuf = ''; s.tainted = false; }
+  else if (data.length >= 1 && data.charCodeAt(0) >= 0x20 && data.charCodeAt(0) !== 0x7f && !/[\r\n\x1b]/.test(data)) s.lineBuf += data;
+  else s.tainted = true;
+  return null;
+}
+
 function handleShellData(serial, data) {
   const s = shellSessions.get(serial);
   if (!s || isShellMasked(serial)) return;
   if (s.busy) { if (data === '\x03') { try { s.abort?.abort(); } catch (_) {} } return; }
   if (!s.pty) { if (!s.starting && data.includes('\r')) { s.ended = false; startShellPty(serial); } return; }
-
-  if (data === '\r') {
-    const line = s.lineBuf.trim();
-    const intercept = !s.tainted && /^adb(\s|$)/.test(line);
-    s.lineBuf = ''; s.tainted = false;
-    if (intercept) { runAdbCommandInTerminal(serial, line); return; }
-  } else if (data === '\x7f') {
-    s.lineBuf = s.lineBuf.slice(0, -1);
-  } else if (data === '\x03' || data === '\x15' || data === '\x04') {
-    s.lineBuf = ''; s.tainted = false;
-  } else if (data.length >= 1 && data.charCodeAt(0) >= 0x20 && data.charCodeAt(0) !== 0x7f && !/[\r\n\x1b]/.test(data)) {
-    s.lineBuf += data;
-  } else {
-    s.tainted = true;
-  }
+  const adbLine = trackTypedLine(s, data);
+  if (adbLine) { runAdbCommandInTerminal(serial, adbLine); return; }
   shellSend(serial, data);
 }
 
@@ -5868,74 +5857,288 @@ async function runAdbCommandInTerminal(serial, line) {
   }
 }
 
-// --- Shell: Tab-key path completion (shared engine, host + viewer) ---
-// Operates on whatever path-looking word sits immediately before the caret.
-// `listDir(dirPath)` is supplied by the caller (direct adb call on the host,
-// a round-trip to the host on the viewer) and must resolve dirPath relative
-// to whatever "current directory" that session is tracking.
-function getCompletionTarget(input) {
-  const pos = input.selectionStart ?? input.value.length;
-  const before = input.value.slice(0, pos);
-  const after = input.value.slice(pos);
-  // Scan back to the start of the current word, but don't stop at whitespace
-  // that's backslash-escaped (part of a name we already completed, e.g.
-  // "Quick\ Sh" is still one word, not "Quick\" + "Sh").
-  let i = before.length;
-  while (i > 0) {
-    if (/\s/.test(before[i - 1]) && before[i - 2] !== '\\') break;
-    i--;
-  }
-  return { partial: before.slice(i), prefixStart: i, before, after };
+// --- Remote terminal: host side (serves a viewer's interactive terminal) ---
+// A viewer's Shell tab is a real PTY too, but the PTY lives on the HOST (that's where the
+// USB device is). The viewer sends keystrokes (termData, viewer->host), the host opens a
+// device PTY and streams its raw output back (termData, host->viewer). Messages carry a
+// per-direction `seq` and each side reassembles in order / drops repeats, since the
+// transport underneath makes no ordering or uniqueness promise. Output is coalesced and
+// rate-limited (see termQueueOutput) so something like `logcat` can't flood the relay.
+const TERM_MAX_SESSIONS_PER_VIEWER = 6;
+const TERM_FLUSH_MS = 25;
+const TERM_FLUSH_MAX_BYTES = 48 * 1024;
+const TERM_PIECE_BYTES = 12 * 1024;
+const TERM_BACKLOG_MAX = 256 * 1024;
+
+function termSendToViewer(t, action, payload) {
+  try { remoteSession.actions[action].send(payload, { target: t.peerId }); } catch (_) {}
 }
 
-// Backslash-escapes characters that are special to sh, so a completed name
-// like "Quick Share" is inserted as "Quick\ Share" — one shell word, exactly
-// like a real terminal's tab-complete — instead of splitting into two
-// arguments once the line is actually run. unescapeShellWord() is the
-// inverse, needed because dirPart/namePrefix are read back out of text we
-// (or the user) may have already escaped on an earlier Tab press.
-function escapeCompletionSegment(s) {
-  return s.replace(/[ \t\n"'\\`$&;|<>()[\]{}*?!~#]/g, '\\$&');
-}
-function unescapeShellWord(s) {
-  return s.replace(/\\(.)/g, '$1');
-}
-
-async function runTabCompletion(input, listDir) {
-  if (!input || input._completing) return;
-  input._completing = true;
-  try {
-    const { partial, prefixStart, before, after } = getCompletionTarget(input);
-    const slashIdx = partial.lastIndexOf('/');
-    const dirPart = slashIdx === -1 ? '' : partial.slice(0, slashIdx + 1);
-    const namePrefix = unescapeShellWord(slashIdx === -1 ? partial : partial.slice(slashIdx + 1));
-    let entries;
-    try { entries = await listDir(dirPart ? unescapeShellWord(dirPart) : '.'); } catch (_) { return; }
-    const matches = entries.filter(e => e.startsWith(namePrefix));
-    if (matches.length === 0) return;
-    let completion;
-    if (matches.length === 1) {
-      completion = matches[0];
-    } else {
-      completion = matches.reduce((a, b) => {
-        let i = 0;
-        while (i < a.length && i < b.length && a[i] === b[i]) i++;
-        return a.slice(0, i);
-      });
-      if (completion === namePrefix) return;
+function handleTermOpen(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host') return;
+  const { sessionId, serial, rows, cols } = data || {};
+  if (typeof sessionId !== 'string' || !sessionId) return;
+  if (!remoteSession.termSessions) remoteSession.termSessions = new Map();
+  if (remoteSession.termSessions.has(sessionId)) return;
+  const refuse = (reason) => {
+    try { remoteSession.actions.termClose.send({ requestId: sessionId + ':end', sessionId, reason }, { target: peerId }); } catch (_) {}
+  };
+  const info = connectedDevices.get(serial);
+  if (!info) return refuse('Device not connected');
+  const sp = info.adb.subprocess.shellProtocol;
+  if (!sp || !sp.isSupported) return refuse('This device does not support the interactive shell protocol (needs Android 7+)');
+  let mine = 0;
+  for (const x of remoteSession.termSessions.values()) if (x.peerId === peerId) mine++;
+  if (mine >= TERM_MAX_SESSIONS_PER_VIEWER) return refuse('Too many open terminals for this viewer');
+  const t = { sessionId, peerId, serial, pty: null, writer: null, outSeq: 0, inNext: 1, inBuf: new Map(),
+    pending: [], pendingBytes: 0, dropped: false, timer: null, closed: false, ready: null };
+  remoteSession.termSessions.set(sessionId, t);
+  debugLogPush(`remote (host): terminal opened for peerId=${peerId} serial=${serial} session=${sessionId.slice(0, 8)}`, 'evt');
+  t.ready = (async () => {
+    try {
+      const pty = await sp.pty({ terminalType: 'xterm-256color' });
+      if (t.closed) { try { pty.kill(); } catch (_) {} return; }
+      t.pty = pty;
+      t.writer = pty.input.getWriter();
+      pty.output.pipeTo(new WritableStream({ write: (chunk) => termQueueOutput(t, chunk) })).catch(() => {});
+      pty.exited.then(
+        (code) => closeTermSession(sessionId, 'Shell exited (code ' + code + ')', true),
+        (err) => closeTermSession(sessionId, (err && err.message) || 'Connection closed', true),
+      );
+      if (Number.isInteger(rows) && Number.isInteger(cols) && rows > 0 && cols > 0) { try { await pty.resize(rows, cols); } catch (_) {} }
+    } catch (err) {
+      closeTermSession(sessionId, 'Failed to open shell: ' + String((err && err.message) || err), true);
     }
-    const isDir = completion.endsWith('/');
-    const escaped = escapeCompletionSegment(completion);
-    const insert = dirPart + escaped + (matches.length === 1 && !isDir ? ' ' : '');
-    input.value = before.slice(0, prefixStart) + insert + after;
-    const newPos = prefixStart + insert.length;
-    input.setSelectionRange(newPos, newPos);
-  } finally {
-    input._completing = false;
+  })();
+}
+
+function termQueueOutput(t, chunk) {
+  if (t.closed) return;
+  if (t.pendingBytes > TERM_BACKLOG_MAX) { t.pending = []; t.pendingBytes = 0; t.dropped = true; }
+  t.pending.push(chunk);
+  t.pendingBytes += chunk.length;
+  if (!t.timer) t.timer = setTimeout(() => termFlush(t), TERM_FLUSH_MS);
+}
+
+function termFlush(t) {
+  t.timer = null;
+  if (t.closed || !remoteSession || remoteSession.role !== 'host') return;
+  let total = 0;
+  for (const c of t.pending) total += c.length;
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of t.pending) { all.set(c, off); off += c.length; }
+  const take = Math.min(all.length, TERM_FLUSH_MAX_BYTES);
+  const rest = all.subarray(take);
+  t.pending = rest.length ? [rest] : [];
+  t.pendingBytes = rest.length;
+  let out = all.subarray(0, take);
+  if (t.dropped) {
+    const mark = new TextEncoder().encode('\r\n\x1b[33m[output truncated — too fast for the remote link]\x1b[0m\r\n');
+    const merged = new Uint8Array(mark.length + out.length);
+    merged.set(mark, 0); merged.set(out, mark.length);
+    out = merged;
+    t.dropped = false;
+  }
+  for (let i = 0; i < out.length; i += TERM_PIECE_BYTES) {
+    termSendToViewer(t, 'termData', { sessionId: t.sessionId, seq: ++t.outSeq, data: uint8ToBase64(out.subarray(i, i + TERM_PIECE_BYTES)) });
+  }
+  if (t.pendingBytes > 0) t.timer = setTimeout(() => termFlush(t), TERM_FLUSH_MS);
+}
+
+function handleTermData(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.termSessions) return;
+  const t = remoteSession.termSessions.get(data && data.sessionId);
+  if (!t || t.peerId !== peerId || t.closed) return;
+  const seq = data.seq;
+  if (!Number.isInteger(seq) || seq < t.inNext || typeof data.data !== 'string') return;
+  t.inBuf.set(seq, data.data);
+  if (t.inBuf.size > 1000) { closeTermSession(t.sessionId, 'Input out of sync', true); return; }
+  while (t.inBuf.has(t.inNext)) {
+    const b64 = t.inBuf.get(t.inNext);
+    t.inBuf.delete(t.inNext);
+    t.inNext++;
+    let bytes;
+    try { bytes = base64ToUint8(b64); } catch (_) { continue; }
+    t.ready.then(() => { if (t.writer && !t.closed) return t.writer.write(bytes).catch(() => {}); });
   }
 }
 
-// --- Remote Shell: host executes on behalf of a remote viewer ---
+function handleTermResize(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.termSessions) return;
+  const t = remoteSession.termSessions.get(data && data.sessionId);
+  if (!t || t.peerId !== peerId || t.closed) return;
+  const { rows, cols } = data;
+  if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1 || rows > 500 || cols > 500) return;
+  t.ready.then(() => { try { return t.pty?.resize(rows, cols); } catch (_) {} });
+}
+
+function handleTermClose(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.termSessions) return;
+  const t = remoteSession.termSessions.get(data && data.sessionId);
+  if (!t || t.peerId !== peerId) return;
+  closeTermSession(t.sessionId, '', false);
+}
+
+function closeTermSession(sessionId, reason, notifyViewer) {
+  const t = remoteSession?.termSessions?.get(sessionId);
+  if (!t) return;
+  remoteSession.termSessions.delete(sessionId);
+  t.closed = true;
+  if (t.timer) { clearTimeout(t.timer); t.timer = null; }
+  const pty = t.pty;
+  t.pty = null; t.writer = null;
+  try { pty?.kill(); } catch (_) {}
+  if (notifyViewer) termSendToViewer(t, 'termClose', { requestId: sessionId + ':end', sessionId, reason: reason || 'Closed by host' });
+  debugLogPush(`remote (host): terminal closed session=${sessionId.slice(0, 8)} (${reason || 'closed'})`, 'evt');
+}
+
+function closeTermSessionsWhere(pred, reason, notifyViewer) {
+  if (!remoteSession?.termSessions) return;
+  for (const t of Array.from(remoteSession.termSessions.values())) {
+    if (pred(t)) closeTermSession(t.sessionId, reason, notifyViewer);
+  }
+}
+
+// --- Remote terminal: viewer side ---
+// One xterm per mirrored device, stored on remoteSession.termBySerial (deliberately NOT a
+// module-level const: this code is reachable on a viewer's very first page load, before the
+// rest of the module has finished evaluating — see mirroredTabElementIds()'s comment).
+function viewerTermStore() {
+  if (!remoteSession.termBySerial) remoteSession.termBySerial = {};
+  return remoteSession.termBySerial;
+}
+
+function showViewerShell() {
+  const tab = document.getElementById('tab-shell');
+  const stack = document.getElementById('viewer-term-stack');
+  if (!tab || !stack || !remoteSession || remoteSession.role !== 'viewer') return;
+  if (!tab.classList.contains('active')) return;
+  const store = viewerTermStore();
+  for (const k of Object.keys(store)) store[k].container.classList.remove('active');
+  const serial = remoteSession.mirror.activeSerial;
+  const empty = document.getElementById('viewer-term-empty');
+  if (!serial || !remoteSession.hostPeerId) { empty?.classList.remove('hidden'); return; }
+  empty?.classList.add('hidden');
+  const s = store[serial] || (store[serial] = createViewerTerm(serial, stack));
+  s.container.classList.add('active');
+  requestAnimationFrame(() => {
+    if (remoteSession?.mirror?.activeSerial !== serial) return;
+    try { s.fit.fit(); } catch (_) {}
+    if (!s.sessionId && !s.ended) openViewerTermSession(s);
+    s.term.focus();
+  });
+}
+
+function createViewerTerm(serial, stack) {
+  const container = document.createElement('div');
+  container.className = 'shell-term-host active';
+  stack.appendChild(container);
+  const { term, fit } = newXterm(container);
+  const s = { serial, term, fit, container, sessionId: null, ended: false, inSeq: 0, outNext: 1, outBuf: new Map(), lineBuf: '', tainted: false };
+  term.onData((d) => viewerTermInput(s, d));
+  term.onResize(({ rows, cols }) => {
+    if (!s.sessionId || !remoteSession?.hostPeerId) return;
+    try { remoteSession.actions.termResize.send({ sessionId: s.sessionId, rows, cols }, { target: remoteSession.hostPeerId }); } catch (_) {}
+  });
+  return s;
+}
+
+function openViewerTermSession(s) {
+  if (!remoteSession?.hostPeerId) return;
+  s.sessionId = crypto.randomUUID();
+  s.ended = false; s.inSeq = 0; s.outNext = 1; s.outBuf = new Map(); s.lineBuf = ''; s.tainted = false;
+  try {
+    remoteSession.actions.termOpen.send({ requestId: s.sessionId, sessionId: s.sessionId, serial: s.serial, rows: s.term.rows, cols: s.term.cols }, { target: remoteSession.hostPeerId });
+  } catch (_) {}
+}
+
+function viewerTermInput(s, data) {
+  if (!s.sessionId) {
+    if (s.ended && data.includes('\r')) openViewerTermSession(s);
+    return;
+  }
+  const adbLine = trackTypedLine(s, data);
+  if (adbLine) {
+    // Wipe the typed text from the device's own line buffer, then explain.
+    viewerTermSend(s, '\x15');
+    s.term.write('\r\n\x1b[33madb push/pull/install are not supported in a remote terminal yet.\x1b[0m\r\n');
+    setTimeout(() => viewerTermSend(s, '\r'), 50);
+    return;
+  }
+  viewerTermSend(s, data);
+}
+
+function viewerTermSend(s, str) {
+  if (!s.sessionId || !remoteSession?.hostPeerId) return;
+  const bytes = new TextEncoder().encode(str);
+  for (let i = 0; i < bytes.length; i += 6000) {
+    try {
+      remoteSession.actions.termData.send({ sessionId: s.sessionId, seq: ++s.inSeq, data: uint8ToBase64(bytes.subarray(i, i + 6000)) }, { target: remoteSession.hostPeerId });
+    } catch (_) {}
+  }
+}
+
+function findViewerTermBySession(sessionId) {
+  const store = remoteSession?.termBySerial;
+  if (!store) return null;
+  for (const k of Object.keys(store)) if (store[k].sessionId === sessionId) return store[k];
+  return null;
+}
+
+function handleViewerTermData(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
+  const s = findViewerTermBySession(data.sessionId);
+  if (!s) return;
+  const seq = data.seq;
+  if (!Number.isInteger(seq) || seq < s.outNext || typeof data.data !== 'string') return;
+  s.outBuf.set(seq, data.data);
+  while (s.outBuf.has(s.outNext)) {
+    const b64 = s.outBuf.get(s.outNext);
+    s.outBuf.delete(s.outNext);
+    s.outNext++;
+    try { s.term.write(base64ToUint8(b64)); } catch (_) {}
+  }
+}
+
+function handleViewerTermClose(data) {
+  if (!remoteSession || remoteSession.role !== 'viewer' || !data) return;
+  const s = findViewerTermBySession(data.sessionId);
+  if (!s) return;
+  markViewerTermEnded(s, data.reason || 'closed by host');
+}
+
+function markViewerTermEnded(s, why) {
+  s.sessionId = null;
+  s.ended = true;
+  s.term.write('\r\n\x1b[33m[Shell ended: ' + why + ' — press Enter to start a new one]\x1b[0m\r\n');
+}
+
+function restartViewerShell() {
+  if (!remoteSession || remoteSession.role !== 'viewer') return;
+  const s = remoteSession.termBySerial?.[remoteSession.mirror.activeSerial];
+  if (!s) return;
+  if (s.sessionId && remoteSession.hostPeerId) {
+    try { remoteSession.actions.termClose.send({ requestId: s.sessionId + ':client-close', sessionId: s.sessionId }, { target: remoteSession.hostPeerId }); } catch (_) {}
+  }
+  s.sessionId = null;
+  s.term.write('\r\n\x1b[90m[Restarting shell...]\x1b[0m\r\n');
+  openViewerTermSession(s);
+  s.term.focus();
+}
+
+function clearViewerShell() {
+  const s = remoteSession?.termBySerial?.[remoteSession.mirror.activeSerial];
+  if (s) { s.term.clear(); s.term.focus(); }
+}
+
+function markAllViewerTermsEnded(why) {
+  const store = remoteSession?.termBySerial;
+  if (!store) return;
+  for (const k of Object.keys(store)) if (store[k].sessionId) markViewerTermEnded(store[k], why);
+}
+
+// --- Remote Shell: host executes on behalf of a remote viewer (legacy one-shot path, kept so older cached viewers still work) ---
 // No approval gate: the share link itself is the authorization boundary (whoever has
 // it can already see live device state and, once connected, run commands) — a
 // per-command approve/deny step added friction without adding real security for the
@@ -5997,112 +6200,6 @@ async function handlePathCompleteRequest(data, peerId) {
     remoteSession.actions.pathCompleteResult.send({ requestId, ok: true, entries }, { target: peerId });
   } catch (_) {
     try { remoteSession.actions.pathCompleteResult.send({ requestId, ok: false }, { target: peerId }); } catch (__) {}
-  }
-}
-
-// --- Remote Shell: viewer-side driver ---
-function requestPathComplete(dir) {
-  return new Promise((resolve) => {
-    if (!remoteSession || remoteSession.role !== 'viewer' || !remoteSession.hostPeerId || !remoteSession.mirror.activeSerial) { resolve([]); return; }
-    const requestId = crypto.randomUUID();
-    const timer = setTimeout(() => { remoteSession.pendingCompletions.delete(requestId); resolve([]); }, 6000);
-    remoteSession.pendingCompletions.set(requestId, (entries) => { clearTimeout(timer); resolve(entries); });
-    try {
-      remoteSession.actions.pathComplete.send({ requestId, serial: remoteSession.mirror.activeSerial, dir }, { target: remoteSession.hostPeerId });
-    } catch (_) {
-      clearTimeout(timer);
-      remoteSession.pendingCompletions.delete(requestId);
-      resolve([]);
-    }
-  });
-}
-
-async function completeViewerShellPath(input) {
-  if (!remoteSession || remoteSession.role !== 'viewer') return;
-  await runTabCompletion(input, (dir) => requestPathComplete(dir));
-}
-
-function handleViewerShellKeydown(event) {
-  if (event.key === 'Enter') { sendRemoteCommand(); return; }
-  if (event.key === 'Tab') { event.preventDefault(); completeViewerShellPath(event.target); }
-}
-
-function focusViewerShellInput() {
-  document.getElementById('viewer-shell-input')?.focus();
-}
-
-function sendRemoteCommand() {
-  const input = document.getElementById('viewer-shell-input');
-  const output = document.getElementById('viewer-shell-output');
-  const term = document.getElementById('viewer-shell-console');
-  if (!input || !output || !remoteSession || remoteSession.role !== 'viewer') return;
-  const cmd = input.value.trim();
-  if (!cmd) return;
-  if (!remoteSession.hostPeerId) { output.textContent += '$ ' + cmd + '\nError: not connected to host yet\n'; return; }
-  if (!remoteSession.mirror.activeSerial) { output.textContent += '$ ' + cmd + '\nError: no device selected\n'; return; }
-  input.value = '';
-  const requestId = crypto.randomUUID();
-  const targetSerial = remoteSession.mirror.activeSerial;
-  const targetDev = remoteSession.mirror.connected.find(d => d.serial === targetSerial);
-  const targetLabel = targetDev ? (targetDev.nickname || targetDev.displayName || targetDev.serial) : targetSerial;
-  const targetCwd = remoteSession.mirror.cwdBySerial?.[targetSerial] || '/';
-  remoteSession.pendingRequests.set(requestId, { cmd, serial: targetSerial, promptCwd: targetCwd });
-  output.textContent += '[' + targetLabel + '] ' + targetCwd + ' $ ' + cmd + '\n';
-  if (term) term.scrollTop = term.scrollHeight;
-  debugLogPush(`remote (viewer): sending cmdRequest requestId=${requestId} to hostPeerId=${remoteSession.hostPeerId}`, 'evt');
-  Promise.resolve(
-    remoteSession.actions.cmdRequest.send({ requestId, serial: targetSerial, command: cmd }, { target: remoteSession.hostPeerId })
-  ).then(() => {
-    debugLogPush(`remote (viewer): cmdRequest send() resolved requestId=${requestId}`, 'ok');
-  }).catch(err => {
-    debugLogPush(`remote (viewer): cmdRequest send() FAILED requestId=${requestId}: ${err && err.message || err}`, 'err');
-    output.textContent += 'Error sending command: ' + (err && err.message || err) + '\n';
-    if (term) term.scrollTop = term.scrollHeight;
-    remoteSession.pendingRequests.delete(requestId);
-  });
-}
-
-function updateViewerCwdLabel() {
-  const el = document.getElementById('viewer-prompt-label');
-  if (!el || !remoteSession) return;
-  const dev = remoteSession.mirror.connected.find(d => d.serial === remoteSession.mirror.activeSerial);
-  if (!dev) { el.textContent = 'none selected $'; return; }
-  const label = dev.nickname || dev.displayName || dev.serial;
-  const cwd = (remoteSession.mirror.activeSerial && remoteSession.mirror.cwdBySerial?.[remoteSession.mirror.activeSerial]) || '/';
-  el.textContent = '[' + label + '] ' + cwd + ' $';
-}
-
-function handleCmdResponse(data) {
-  if (!remoteSession) return;
-  const { requestId, ok, output: out, error, denied, cwd } = data || {};
-  const req = remoteSession.pendingRequests.get(requestId);
-  remoteSession.pendingRequests.delete(requestId);
-  const serial = req ? req.serial : remoteSession.mirror.activeSerial;
-  if (serial && cwd) {
-    if (!remoteSession.mirror.cwdBySerial) remoteSession.mirror.cwdBySerial = {};
-    remoteSession.mirror.cwdBySerial[serial] = cwd;
-    // The live prompt label (updateViewerCwdLabel) now shows the new directory
-    // immediately, so there's no need for a separate confirmation line in the history.
-    if (serial === remoteSession.mirror.activeSerial) updateViewerCwdLabel();
-  }
-  const text = denied ? '(denied by host)\n' : ok ? (out || '') + '\n' : 'Error: ' + (error || 'unknown error') + '\n';
-  if (serial && serial === remoteSession.mirror.activeSerial) {
-    const output = document.getElementById('viewer-shell-output');
-    const term = document.getElementById('viewer-shell-console');
-    if (output) { output.textContent += text; if (term) term.scrollTop = term.scrollHeight; }
-  } else if (serial) {
-    // Response arrived for a device the viewer has since switched away from —
-    // stash it in that device's own console instead of the currently visible one.
-    if (!remoteSession.mirror.shellBySerial) remoteSession.mirror.shellBySerial = {};
-    remoteSession.mirror.shellBySerial[serial] = (remoteSession.mirror.shellBySerial[serial] || '') + text;
-  }
-}
-
-function clearViewerShell() {
-  const el = document.getElementById('viewer-shell-output');
-  if (el) el.textContent = '';
-  if (remoteSession && remoteSession.mirror.shellBySerial && remoteSession.mirror.activeSerial) {
-    delete remoteSession.mirror.shellBySerial[remoteSession.mirror.activeSerial];
   }
 }
 
@@ -6250,7 +6347,7 @@ function switchTab(tabEl, contentId) {
   tabEl.classList.add('active');
   tabEl.parentElement.parentElement.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
   document.getElementById(contentId).classList.add('active');
-  if (contentId === 'tab-shell') showActiveShell();
+  if (contentId === 'tab-shell') { if (isViewerMode()) showViewerShell(); else showActiveShell(); }
 }
 function copyPanel(id) { navigator.clipboard.writeText(document.getElementById(id).innerText); }
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
@@ -6533,7 +6630,6 @@ window.changeFontSize = changeFontSize;
 window.renderProperties = renderProperties;
 window.renderFeatures = renderFeatures;
 window.renderPackages = renderPackages;
-window.focusViewerShellInput = focusViewerShellInput;
 window.connectAvailable = connectAvailable;
 window.showHelpModal = showHelpModal;
 window.toggleDeviceSelection = toggleDeviceSelection;
@@ -6542,9 +6638,7 @@ window.disconnectSelected = disconnectSelected;
 window.startShareSession = startShareSession;
 window.stopShareSession = stopShareSession;
 window.leaveRemoteSession = leaveRemoteSession;
-window.sendRemoteCommand = sendRemoteCommand;
 window.clearViewerShell = clearViewerShell;
-window.handleViewerShellKeydown = handleViewerShellKeydown;
 window.requestControl = requestControl;
 window.releaseControl = releaseControl;
 window.sendControlKey = sendControlKey;
@@ -6562,6 +6656,7 @@ window.requestScreenshot = requestScreenshot;
 window.requestLongScreenshot = requestLongScreenshot;
 window.clearShell = clearShell;
 window.restartShell = restartShell;
+window.restartViewerShell = restartViewerShell;
 window.toggleHostShellMask = toggleHostShellMask;
 window.refreshRKP = refreshRKP;
 

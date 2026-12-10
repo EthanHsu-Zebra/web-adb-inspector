@@ -728,7 +728,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121001">
+<link rel="stylesheet" href="bundle.css?v=2026121002">
 </head>
 <body>
 
@@ -904,16 +904,16 @@
         </div>
         <div class="panel viewer-only">
           <div class="panel-header">
-            <h3>Remote Shell <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(runs on the host's connected device)</span></h3>
+            <h3>Remote Shell <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(interactive terminal on the host's connected device)</span></h3>
             <div class="panel-actions">
+              <button class="btn btn-sm" onclick="restartViewerShell()" title="Close this shell and open a fresh one">Restart</button>
               <button class="btn btn-sm" onclick="clearViewerShell()">Clear</button>
             </div>
           </div>
-          <div class="terminal-console" id="viewer-shell-console" onclick="focusViewerShellInput()">
-            <div id="viewer-shell-output" class="terminal-history"></div>
-            <div class="terminal-prompt-line">
-              <span class="terminal-prompt-label" id="viewer-prompt-label">none selected $</span>
-              <input id="viewer-shell-input" class="terminal-input" type="text" onkeydown="handleViewerShellKeydown(event)" autocomplete="off" spellcheck="false" autocapitalize="off">
+          <div class="shell-term-wrap">
+            <div id="viewer-term-stack" class="shell-term-stack"></div>
+            <div id="viewer-term-empty" class="shell-mask">
+              <div>Select a device on the left to open its shell.</div>
             </div>
           </div>
         </div>
@@ -998,6 +998,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121001"></script>
+<script type="module" src="bundle.js?v=2026121002"></script>
 </body>
 </html>
