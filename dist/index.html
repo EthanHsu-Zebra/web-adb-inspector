@@ -735,7 +735,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121004">
+<link rel="stylesheet" href="bundle.css?v=2026121005">
 </head>
 <body>
 
@@ -913,13 +913,6 @@
           </div>
           <div id="shell-term-wrap" class="shell-term-wrap">
             <div id="shell-term-stack" class="shell-term-stack"></div>
-            <div id="shell-mask" class="shell-mask hidden">
-              <div>
-                <div style="font-size:2rem;">&#128274;</div>
-                <div style="font-weight:600;color:var(--text);margin:0.25rem 0;">Shell locked &mdash; this device is under remote control</div>
-                <div style="font-size:0.85rem;">The remote controller can unlock it. It also unlocks automatically when their session ends or the connection drops.</div>
-              </div>
-            </div>
           </div>
         </div>
         <div class="panel viewer-only">
@@ -969,7 +962,6 @@
               </select>
               <button id="btn-toggle-audio" class="btn btn-sm hidden" onclick="toggleControlAudio()" title="Mute or unmute mirrored device audio">&#128266; Sound On</button>
               <button id="btn-request-control" class="btn btn-sm" onclick="requestControl()">Request Control</button>
-              <button id="btn-toggle-host-shell-mask" class="btn btn-sm hidden" onclick="toggleHostShellMask()" title="While you control this device, the host's own shell tab is locked. Unmask it to let the host use their shell again.">&#128274; Unmask Host Shell</button>
               <button id="btn-release-control" class="btn btn-sm hidden" onclick="releaseControl()">Release Control</button>
             </div>
           </div>
@@ -1031,6 +1023,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121004"></script>
+<script type="module" src="bundle.js?v=2026121005"></script>
 </body>
 </html>

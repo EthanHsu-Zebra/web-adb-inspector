@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.42.0';
+const APP_VERSION = '1.43.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -1724,7 +1724,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat', 'shellMask', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1864,7 +1864,6 @@ async function startShareSessionWithToken(relayToken, tokenName) {
   actions.pathComplete.onMessage = (data, ctx) => handlePathCompleteRequest(data, ctx.peerId);
   actions.controlRequest.onMessage = (data, ctx) => handleControlRequest(data, ctx.peerId);
   actions.controlRelease.onMessage = (data, ctx) => handleControlRelease(data, ctx.peerId);
-  actions.shellMask.onMessage = (data, ctx) => handleShellMask(data, ctx.peerId);
   actions.termOpen.onMessage = (data, ctx) => handleTermOpen(data, ctx.peerId);
   actions.termData.onMessage = (data, ctx) => handleTermData(data, ctx.peerId);
   actions.termResize.onMessage = (data, ctx) => handleTermResize(data, ctx.peerId);
@@ -2359,7 +2358,6 @@ function handleControlRelease(data, peerId) {
 // one row per currently-controlled device (since control is now per-device, more than
 // one can be active at once), each with its own Stop button. Hides itself when empty.
 function showControlActiveBanner() {
-  updateShellMask();
   const el = document.getElementById('control-active-banner');
   if (!el || !remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.controlBySerial.size === 0) { el.classList.add('hidden'); el.innerHTML = ''; return; }
@@ -2381,7 +2379,6 @@ function showControlActiveBanner() {
 }
 
 function hideControlActiveBanner() {
-  updateShellMask();
   const el = document.getElementById('control-active-banner');
   if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
 }
@@ -3984,7 +3981,6 @@ function handleControlResponse(data) {
     decoder: null, decoderWriter: null, decoderConfigured: false,
     streamGen: null, audioStreamGen: null,
     audioMuted: false, audioDecoder: null, audioCtx: null, nextAudioTime: 0,
-    hostShellMasked: true,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
 }
@@ -4227,9 +4223,7 @@ function renderControlTab() {
     }
     setOrientationBadge(entry.orientation);
     updateAudioButtonUI(entry);
-    updateHostShellMaskButton(entry);
   } else {
-    updateHostShellMaskButton(null);
     setControlStatus(serial ? 'Not in control' : 'Select a device to request control');
     if (reqBtn) { reqBtn.classList.remove('hidden'); reqBtn.disabled = !serial; }
     relBtn?.classList.add('hidden');
@@ -5532,7 +5526,7 @@ function showActiveShell() {
   const tab = document.getElementById('tab-shell');
   if (!tab || !tab.classList.contains('active') || isViewerMode()) return;
   for (const s of shellSessions.values()) s.container.classList.remove('active');
-  if (!activeSerial || !connectedDevices.has(activeSerial)) { updateShellMask(); return; }
+  if (!activeSerial || !connectedDevices.has(activeSerial)) return;
   const serial = activeSerial;
   const s = shellSessions.get(serial) || getShellSession(serial);
   if (!s) return;
@@ -5541,7 +5535,7 @@ function showActiveShell() {
     if (activeSerial !== serial) return;
     try { s.fit.fit(); } catch (_) {}
     if (!s.pty && !s.starting && !s.ended) startShellPty(serial);
-    updateShellMask();
+    s.term.focus();
   });
 }
 
@@ -5605,7 +5599,7 @@ function disposeShellSession(serial) {
 function restartShell() {
   const serial = activeSerial;
   const s = serial && shellSessions.get(serial);
-  if (!s || isShellMasked(serial)) return;
+  if (!s) return;
   try { s.abort?.abort(); } catch (_) {}
   const pty = s.pty;
   s.pty = null; s.writer = null; s.ended = false;
@@ -5619,63 +5613,6 @@ function restartShell() {
 function clearShell() {
   const s = activeSerial && shellSessions.get(activeSerial);
   if (s) { s.term.clear(); s.term.focus(); }
-}
-
-// --- Shell mask: locked while a remote viewer controls this device ---
-// The host's terminal is covered and its input disabled the moment a viewer is granted
-// control of the device, so the host can't type into a device someone else is driving.
-// ONLY the controlling viewer can lift it (shellMask action, see handleShellMask) — or it
-// lifts by itself the instant that control session ends for ANY reason (viewer released,
-// host pressed Stop Control, viewer dropped/closed, device unplugged, share stopped):
-// every one of those paths already funnels through show/hideControlActiveBanner(), which
-// calls updateShellMask(), so there's no separate "connection dropped" code to keep in sync.
-function isShellMasked(serial) {
-  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.controlBySerial) return false;
-  const e = remoteSession.controlBySerial.get(serial);
-  return !!(e && !e.shellUnmasked);
-}
-
-function updateShellMask() {
-  const mask = document.getElementById('shell-mask');
-  const masked = !!activeSerial && isShellMasked(activeSerial);
-  if (mask) mask.classList.toggle('hidden', !masked);
-  for (const [serial, s] of shellSessions) {
-    const m = isShellMasked(serial);
-    s.term.options.disableStdin = m;
-    if (m) { try { s.term.blur(); } catch (_) {} }
-  }
-  if (!masked && activeSerial) {
-    const tab = document.getElementById('tab-shell');
-    if (tab && tab.classList.contains('active')) shellSessions.get(activeSerial)?.term.focus();
-  }
-}
-
-function handleShellMask(data, peerId) {
-  if (!remoteSession || remoteSession.role !== 'host') return;
-  const { serial, grantId, masked } = data || {};
-  const e = remoteSession.controlBySerial.get(serial);
-  if (!e || e.peerId !== peerId || e.grantId !== grantId) return;
-  e.shellUnmasked = masked === false;
-  updateShellMask();
-  debugLogPush(`remote (host): viewer ${e.shellUnmasked ? 'UNMASKED' : 'masked'} the host shell for ${serial}`, 'evt');
-}
-
-// Viewer side: the Remote Control tab's "Unmask Host Shell" button.
-function toggleHostShellMask() {
-  const entry = getActiveControlEntry();
-  if (!entry || !remoteSession.hostPeerId) return;
-  entry.hostShellMasked = !entry.hostShellMasked;
-  const serial = remoteSession.mirror.activeSerial;
-  try { remoteSession.actions.shellMask.send({ serial, grantId: entry.grantId, masked: entry.hostShellMasked }, { target: remoteSession.hostPeerId }); } catch (_) {}
-  updateHostShellMaskButton(entry);
-}
-
-function updateHostShellMaskButton(entry) {
-  const b = document.getElementById('btn-toggle-host-shell-mask');
-  if (!b) return;
-  if (!entry) { b.classList.add('hidden'); return; }
-  b.classList.remove('hidden');
-  b.textContent = entry.hostShellMasked ? '\u{1F512} Unmask Host Shell' : '\u{1F513} Mask Host Shell';
 }
 
 // --- Shell: typed-line tracking + `adb ...` interception ---
@@ -5699,7 +5636,7 @@ function trackTypedLine(s, data) {
 
 function handleShellData(serial, data) {
   const s = shellSessions.get(serial);
-  if (!s || isShellMasked(serial)) return;
+  if (!s) return;
   if (s.busy) { if (data === '\x03') { try { s.abort?.abort(); } catch (_) {} } return; }
   if (!s.pty) { if (!s.starting && data.includes('\r')) { s.ended = false; startShellPty(serial); } return; }
   const adbLine = trackTypedLine(s, data);
@@ -6294,7 +6231,6 @@ function shellCtlTarget() {
   const serial = activeSerial;
   const s = serial && shellSessions.get(serial);
   if (!s || !s.pty) { setStatus('Open the shell first (Shell tab)', 'warn'); return null; }
-  if (isShellMasked(serial)) { setStatus('The shell is locked while the device is under remote control', 'warn'); return null; }
   if (s.busy) { setStatus('Another adb command is still running', 'warn'); return null; }
   return { run: (line, opts) => runAdbCommandInTerminal(serial, line, { noWipe: true, ...opts }) };
 }
@@ -7155,7 +7091,6 @@ window.restartViewerShell = restartViewerShell;
 window.shellPushDialog = shellPushDialog;
 window.shellPullDialog = shellPullDialog;
 window.shellAdbMenu = shellAdbMenu;
-window.toggleHostShellMask = toggleHostShellMask;
 window.refreshRKP = refreshRKP;
 
 // --- RKP: Google-connectivity + Android 15 generic HAL-based checks ---
