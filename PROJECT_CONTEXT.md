@@ -205,6 +205,9 @@ Applied the `apple-design` skill's visual/material principles (not its gesture/s
 
 ## 7. Known Bugs and Fixes
 
+### v1.44.0 — Debug console: search/filter box + presets, Copy copies what's shown
+The Debug console (header "Debug" button) now has a filter box: space-separated words are AND-ed, `|` separates OR groups, case-insensitive, matched against the whole line (time, `[LEVEL]`, message) — e.g. `video gap|decoder rejected|uplink`. A "Presets" menu fills it for you (Video problems / Warnings & errors / Remote session), the header counter shows "(M of N entries)", and **Copy copies only the lines currently shown** (everything when the box is empty). `debugLogPush` rows are now built with text nodes instead of `innerHTML`, which also closes the XSS hole noted in `SECURITY_IMPROVEMENTS.md` for the debug log (log text can contain device/peer-supplied strings). Each browser page has its OWN console and log: the host's page logs `remote (host): ...` lines (incl. `relay uplink backlog`, `keyframe resync`), the viewer's page logs `remote (viewer): ...` lines (`video gap`, `late/duplicate video packet`, `decoder rejected a packet`) — for the ghosted-video investigation (v1.43.1) the viewer's console is the primary one, the host's is secondary. 14 new checks in the scratch CDP harness; all earlier suites still pass.
+
 ### v1.43.1 — remote-control video: ghosted/shifted frames "from time to time" (ROOT CAUSE NOT CONFIRMED — defensive fix + diagnostics)
 Symptom (user screenshot): the viewer's mirrored screen shows a smeared, double-exposed picture (UI labels appearing twice, horizontal tearing) that clears by itself later. That is the signature of H.264 delta frames decoded against missing/mismatched reference frames: ONE lost or rejected packet corrupts everything until the encoder's next keyframe (scrcpy's default I-frame interval is ~10 s, hence "from time to time").
 

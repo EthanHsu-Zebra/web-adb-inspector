@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.43.1';
+const APP_VERSION = '1.44.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -96,19 +96,71 @@ function isViewerMode() { return !!(remoteSession && remoteSession.role === 'vie
 
 // --- Debug Console ---
 const debugLog = [];
+// Debug console filter: "video gap|decoder rejected|uplink" = OR of groups split on "|",
+// and inside a group every space-separated word must appear (AND). Case-insensitive, matched
+// against the whole displayed line (time, [LEVEL] and message).
+let debugFilterQuery = '';
+function debugLineText(d) { return `${d.ts} [${d.level.toUpperCase()}] ${d.msg}`; }
+function debugMatches(d) {
+  const q = debugFilterQuery.trim().toLowerCase();
+  if (!q) return true;
+  const hay = debugLineText(d).toLowerCase();
+  return q.split('|').some((group) => {
+    const words = group.trim().split(/\s+/).filter(Boolean);
+    return words.length > 0 && words.every((w) => hay.includes(w));
+  });
+}
+function debugRow(d) {
+  const row = document.createElement('div');
+  row.className = 'debug-entry';
+  const ts = document.createElement('span');
+  ts.className = 'debug-ts';
+  ts.textContent = d.ts;
+  const lv = document.createElement('span');
+  lv.className = 'debug-' + d.level;
+  lv.textContent = `[${d.level.toUpperCase()}]`;
+  row.append(ts, lv, document.createTextNode(' ' + d.msg)); // text nodes: log text can contain device/peer-supplied strings
+  return row;
+}
+function updateDebugCount() {
+  const cnt = document.getElementById('debug-count');
+  if (!cnt) return;
+  const shown = debugLog.filter(debugMatches).length;
+  cnt.textContent = (debugFilterQuery.trim() && debugLog.length) ? `(${shown} of ${debugLog.length} entries)` : `(${debugLog.length} entries)`;
+}
 function debugLogPush(msg, level) {
   level = level || 'evt';
   const ts = new Date().toLocaleTimeString('en-GB', {hour12:false}) + '.' + String(new Date().getMilliseconds()).padStart(3,'0');
-  debugLog.push({ts, msg, level});
+  const d = { ts, msg, level };
+  debugLog.push(d);
   const el = document.getElementById('debug-output');
-  if (!el) return;
-  const row = document.createElement('div');
-  row.className = 'debug-entry';
-  row.innerHTML = `<span class="debug-ts">${ts}</span><span class="debug-${level}">[${level.toUpperCase()}]</span> ${msg}`;
-  el.appendChild(row);
-  el.scrollTop = el.scrollHeight;
-  const cnt = document.getElementById('debug-count');
-  if (cnt) cnt.textContent = `(${debugLog.length} entries)`;
+  if (el && debugMatches(d)) {
+    el.appendChild(debugRow(d));
+    el.scrollTop = el.scrollHeight;
+  }
+  updateDebugCount();
+}
+function setDebugFilter(q) {
+  debugFilterQuery = String(q || '');
+  const el = document.getElementById('debug-output');
+  if (el) {
+    el.textContent = '';
+    for (const d of debugLog) if (debugMatches(d)) el.appendChild(debugRow(d));
+    el.scrollTop = el.scrollHeight;
+  }
+  updateDebugCount();
+}
+const DEBUG_PRESETS = {
+  video: 'video gap|late/duplicate|decoder rejected|keyframe|uplink backlog|scrcpy',
+  problems: '[WARN]|[ERR]',
+  remote: 'remote (host)|remote (viewer)',
+};
+function applyDebugPreset(sel) {
+  const q = DEBUG_PRESETS[sel.value] !== undefined ? DEBUG_PRESETS[sel.value] : '';
+  sel.value = '';
+  const input = document.getElementById('debug-filter');
+  if (input) input.value = q;
+  setDebugFilter(q);
 }
 function toggleDebugConsole() {
   const el = document.getElementById('debug-console');
@@ -118,12 +170,15 @@ function clearDebugLog() {
   debugLog.length = 0;
   const el = document.getElementById('debug-output');
   if (el) el.innerHTML = '';
-  const cnt = document.getElementById('debug-count');
-  if (cnt) cnt.textContent = '(0 entries)';
+  updateDebugCount();
 }
+// Copies only what the filter currently shows (everything when the filter is empty).
 function copyDebugLog() {
-  const text = debugLog.map(d => `${d.ts} [${d.level.toUpperCase()}] ${d.msg}`).join('\n');
-  navigator.clipboard.writeText(text).catch(()=>{});
+  const lines = debugLog.filter(debugMatches).map(debugLineText);
+  navigator.clipboard.writeText(lines.join('\n')).then(
+    () => setStatus(`Copied ${lines.length} log line${lines.length === 1 ? '' : 's'}`, 'ok'),
+    () => setStatus('Could not copy the log (clipboard blocked)', 'warn'),
+  );
 }
 
 const SDK_PREFIXES = ['android.hardware.', 'android.software.', 'android.feature.', 'com.google.android.feature.'];
@@ -6870,6 +6925,8 @@ window.dataCache = dataCache;
 window.toggleDebugConsole = toggleDebugConsole;
 window.clearDebugLog = clearDebugLog;
 window.copyDebugLog = copyDebugLog;
+window.setDebugFilter = setDebugFilter;
+window.applyDebugPreset = applyDebugPreset;
 // --- Local ADB Server Bridge (USB + tcpip 5555 + emulators without adb kill-server) ---
 const ADB_BRIDGE_HTTP = 'http://127.0.0.1:5038';
 const ADB_BRIDGE_WS = 'ws://127.0.0.1:5038';

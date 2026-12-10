@@ -735,7 +735,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121006">
+<link rel="stylesheet" href="bundle.css?v=2026121007">
 </head>
 <body>
 
@@ -1014,15 +1014,22 @@
 <div id="debug-console" class="debug-console hidden">
   <div class="debug-console-header">
     <span>Debug Console <span id="debug-count" style="color:var(--muted);font-weight:400"></span></span>
-    <div style="display:flex;gap:0.3rem">
+    <div style="display:flex;gap:0.3rem;flex:1;justify-content:flex-end;align-items:center;flex-wrap:wrap">
+      <input id="debug-filter" type="search" placeholder="Filter  (words = AND, | = OR)" oninput="setDebugFilter(this.value)" autocomplete="off" spellcheck="false" style="min-width:12rem;flex:0 1 20rem;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:0.2rem 0.5rem;font-size:0.8rem;">
+      <select class="btn btn-sm" onchange="applyDebugPreset(this)" title="Fill the filter with a ready-made search">
+        <option value="">Presets &#9662;</option>
+        <option value="video">Video problems</option>
+        <option value="problems">Warnings &amp; errors</option>
+        <option value="remote">Remote session</option>
+      </select>
       <button class="btn btn-sm" onclick="clearDebugLog()">Clear</button>
-      <button class="btn btn-sm" onclick="copyDebugLog()">Copy</button>
+      <button class="btn btn-sm" onclick="copyDebugLog()" title="Copies the lines currently shown (all lines if the filter is empty)">Copy</button>
       <button class="btn btn-sm" onclick="toggleDebugConsole()">Close</button>
     </div>
   </div>
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121006"></script>
+<script type="module" src="bundle.js?v=2026121007"></script>
 </body>
 </html>
