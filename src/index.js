@@ -1,5 +1,8 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.39.4';
+const APP_VERSION = '1.40.0';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
 import {
   Adb, AdbFeature,
   AdbDaemonTransport,
@@ -1242,15 +1245,6 @@ function disconnectSelected() {
 }
 
 function selectDevice(serial) {
-  // Save current device shell output before switching
-  if (activeSerial && activeSerial !== serial) {
-    const currentShell = document.getElementById('shell-output');
-    if (currentShell) {
-      if (!dataCache.shellBySerial) dataCache.shellBySerial = {};
-      dataCache.shellBySerial[activeSerial] = currentShell.textContent;
-    }
-  }
-
   const info = connectedDevices.get(serial);
   if (!info) return;
   activeSerial = serial;
@@ -1260,14 +1254,8 @@ function selectDevice(serial) {
     (info._displayName || serial) + (nick ? ' ("' + nick + '")' : '') + ' (' + serial + ')';
   renderDeviceList();
 
-  // Restore persisted shell output if cached
-  const shellEl = document.getElementById('shell-output');
-  if (shellEl) {
-    shellEl.textContent = dataCache.shellBySerial?.[serial] || '';
-    const term = document.getElementById('shell-console');
-    if (term) term.scrollTop = term.scrollHeight;
-  }
-  updateShellCwdLabel();
+  // Each device keeps its own live terminal session — just bring this one to the front.
+  showActiveShell();
   document.getElementById('search-props').value = '';
   document.getElementById('search-features').value = '';
   document.getElementById('search-packages').value = '';
@@ -1736,7 +1724,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'shellMask']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1876,6 +1864,7 @@ async function startShareSessionWithToken(relayToken, tokenName) {
   actions.pathComplete.onMessage = (data, ctx) => handlePathCompleteRequest(data, ctx.peerId);
   actions.controlRequest.onMessage = (data, ctx) => handleControlRequest(data, ctx.peerId);
   actions.controlRelease.onMessage = (data, ctx) => handleControlRelease(data, ctx.peerId);
+  actions.shellMask.onMessage = (data, ctx) => handleShellMask(data, ctx.peerId);
   actions.inputEvent.onMessage = (data, ctx) => handleInputEvent(data, ctx.peerId);
   actions.apkTransferStart.onMessage = (data, ctx) => handleApkTransferStart(data, ctx.peerId);
   actions.apkTransferChunk.onMessage = (data, ctx) => handleApkTransferChunk(data, ctx.peerId);
@@ -2360,6 +2349,7 @@ function handleControlRelease(data, peerId) {
 // one row per currently-controlled device (since control is now per-device, more than
 // one can be active at once), each with its own Stop button. Hides itself when empty.
 function showControlActiveBanner() {
+  updateShellMask();
   const el = document.getElementById('control-active-banner');
   if (!el || !remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.controlBySerial.size === 0) { el.classList.add('hidden'); el.innerHTML = ''; return; }
@@ -2381,6 +2371,7 @@ function showControlActiveBanner() {
 }
 
 function hideControlActiveBanner() {
+  updateShellMask();
   const el = document.getElementById('control-active-banner');
   if (el) { el.classList.add('hidden'); el.innerHTML = ''; }
 }
@@ -2776,6 +2767,7 @@ async function handleInputEvent(data, peerId) {
 // pending control session for a device that just went away is always cleaned up, no
 // matter which of the six independent disconnect paths triggered the removal.
 function notifyDeviceRemoved(serial) {
+  disposeShellSession(serial);
   if (!remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.controlBySerial.has(serial)) stopControlSession(serial, 'device disconnected');
   const before = remoteSession.controlRequestQueue.length;
@@ -3993,6 +3985,7 @@ function handleControlResponse(data) {
     decoder: null, decoderWriter: null, decoderConfigured: false,
     streamGen: null, audioStreamGen: null,
     audioMuted: false, audioDecoder: null, audioCtx: null, nextAudioTime: 0,
+    hostShellMasked: true,
   };
   if (serial === remoteSession.mirror.activeSerial) renderControlTab();
 }
@@ -4235,7 +4228,9 @@ function renderControlTab() {
     }
     setOrientationBadge(entry.orientation);
     updateAudioButtonUI(entry);
+    updateHostShellMaskButton(entry);
   } else {
+    updateHostShellMaskButton(null);
     setControlStatus(serial ? 'Not in control' : 'Select a device to request control');
     if (reqBtn) { reqBtn.classList.remove('hidden'); reqBtn.disabled = !serial; }
     relBtn?.classList.add('hidden');
@@ -5481,44 +5476,397 @@ function renderRKPTable(rows) {
 }
 
 // --- Shell ---
-function updateShellCwdLabel() {
-  const el = document.getElementById('shell-prompt-label');
-  if (el) el.textContent = ((activeSerial && dataCache.cwdBySerial?.[activeSerial]) || '/') + ' $';
+// --- Shell: real interactive terminal (host) ---
+// A genuine device PTY streamed into an xterm.js terminal — same experience as PuTTY or
+// `adb shell` in cmd: the device's own shell does line editing, history, tab-completion,
+// colours, curses apps (top, vi), Ctrl+C, etc. One independent session per connected
+// device, created lazily the first time that device's Shell tab is shown and kept alive
+// (scrollback and all) while the user switches tabs or devices.
+//
+// Typed lines starting with `adb ` are intercepted here instead of reaching the device
+// (there's no adb binary on a device) — see runAdbCommandInTerminal().
+const shellSessions = new Map(); // serial -> {term, fit, container, pty, writer, starting, lineBuf, tainted, busy, abort}
+const SHELL_ENCODER = new TextEncoder();
+
+function getShellSession(serial) {
+  let s = shellSessions.get(serial);
+  if (s) return s;
+  const stack = document.getElementById('shell-term-stack');
+  if (!stack) return null;
+  const container = document.createElement('div');
+  container.className = 'shell-term-host active';
+  stack.appendChild(container);
+  const term = new Terminal({
+    cursorBlink: true,
+    scrollback: 5000,
+    fontFamily: 'Consolas, "Cascadia Mono", "Courier New", monospace',
+    fontSize: 13,
+    theme: { background: '#000000', foreground: '#e5e5ea', cursor: '#0a84ff', selectionBackground: 'rgba(10,132,255,0.35)' },
+  });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open(container);
+  s = { serial, term, fit, container, pty: null, writer: null, starting: false, lineBuf: '', tainted: false, busy: false, abort: null };
+  term.onData((d) => handleShellData(serial, d));
+  term.onResize(({ rows, cols }) => { try { s.pty?.resize(rows, cols); } catch (_) {} });
+  // Ctrl+C copies when text is selected (like PuTTY/Windows Terminal); otherwise it goes
+  // through to the device as a real interrupt.
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type === 'keydown' && ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
+      navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+      term.clearSelection();
+      return false;
+    }
+    return true;
+  });
+  shellSessions.set(serial, s);
+  return s;
 }
 
-// The input lives inline as the console's last line rather than in a separate bar —
-// clicking anywhere in the console (e.g. to scroll or read history) should still put
-// the cursor back in it, like clicking into a real terminal window.
-function focusShellInput() {
-  document.getElementById('shell-input')?.focus();
+// Brings the active device's terminal to the front (creating/starting it if needed).
+// No-op unless the Shell tab is actually the visible tab — a hidden container can't be
+// measured for fit(), so sessions are only created once the user really opens the tab.
+function showActiveShell() {
+  const tab = document.getElementById('tab-shell');
+  if (!tab || !tab.classList.contains('active') || isViewerMode()) return;
+  for (const s of shellSessions.values()) s.container.classList.remove('active');
+  if (!activeSerial || !connectedDevices.has(activeSerial)) { updateShellMask(); return; }
+  const serial = activeSerial;
+  const s = shellSessions.get(serial) || getShellSession(serial);
+  if (!s) return;
+  s.container.classList.add('active');
+  requestAnimationFrame(() => {
+    if (activeSerial !== serial) return;
+    try { s.fit.fit(); } catch (_) {}
+    if (!s.pty && !s.starting && !s.ended) startShellPty(serial);
+    updateShellMask();
+  });
 }
 
-async function runShell() {
-  const input = document.getElementById('shell-input');
-  const output = document.getElementById('shell-output');
-  const term = document.getElementById('shell-console');
-  const cmd = input.value.trim();
-  if (!cmd || !activeSerial) return;
-  const info = connectedDevices.get(activeSerial);
-  if (!info) return;
-  input.value = '';
-  if (!dataCache.cwdBySerial) dataCache.cwdBySerial = {};
-  const cwd = dataCache.cwdBySerial[activeSerial] || null;
-  output.textContent += (cwd || '/') + ' $ ' + cmd + '\n';
-  try {
-    const raw = await adbShell(info.adb, wrapWithCwdTracking(cwd, cmd));
-    const { text, cwd: newCwd } = extractCwdMarker(raw);
-    if (newCwd) dataCache.cwdBySerial[activeSerial] = newCwd;
-    output.textContent += text + '\n';
-    // The live prompt label below (updateShellCwdLabel) now shows the new directory
-    // immediately, so there's no need for a separate confirmation line in the history.
-    updateShellCwdLabel();
-  } catch (err) {
-    output.textContent += 'Error: ' + String(err.message || err) + '\n';
+async function startShellPty(serial) {
+  const s = shellSessions.get(serial);
+  const info = connectedDevices.get(serial);
+  if (!s || !info || s.pty || s.starting) return;
+  const sp = info.adb.subprocess.shellProtocol;
+  if (!sp || !sp.isSupported) {
+    s.term.write('\x1b[31mThis device does not support the interactive shell protocol (needs Android 7+).\x1b[0m\r\n');
+    s.ended = true;
+    return;
   }
-  if (term) term.scrollTop = term.scrollHeight;
+  s.starting = true;
+  s.ended = false;
+  try {
+    const pty = await sp.pty({ terminalType: 'xterm-256color' });
+    s.pty = pty;
+    s.writer = pty.input.getWriter();
+    pty.output.pipeTo(new WritableStream({ write: (chunk) => { s.term.write(chunk); } })).catch(() => {});
+    pty.exited.then(
+      (code) => onShellExit(serial, pty, 'exit code ' + code),
+      (err) => onShellExit(serial, pty, (err && err.message) || 'connection closed'),
+    );
+    try { await pty.resize(s.term.rows, s.term.cols); } catch (_) {}
+  } catch (err) {
+    s.term.write('\x1b[31mFailed to open shell: ' + String((err && err.message) || err).replace(/\n/g, ' ') + '\x1b[0m\r\n');
+    s.ended = true;
+  } finally {
+    s.starting = false;
+  }
 }
-function runCmd(cmd) { document.getElementById('shell-input').value = cmd; runShell(); }
+
+function onShellExit(serial, pty, why) {
+  const s = shellSessions.get(serial);
+  if (!s || s.pty !== pty) return; // a deliberate restart already replaced this one
+  s.pty = null;
+  s.writer = null;
+  s.ended = true;
+  s.term.write('\r\n\x1b[33m[Shell ended: ' + why + ' — press Enter to start a new one]\x1b[0m\r\n');
+}
+
+function shellSend(serial, data) {
+  const s = shellSessions.get(serial);
+  if (!s || !s.writer) return;
+  try { s.writer.write(typeof data === 'string' ? SHELL_ENCODER.encode(data) : data).catch(() => {}); } catch (_) {}
+}
+
+function disposeShellSession(serial) {
+  const s = shellSessions.get(serial);
+  if (!s) return;
+  shellSessions.delete(serial);
+  try { s.abort?.abort(); } catch (_) {}
+  const pty = s.pty;
+  s.pty = null;
+  try { pty?.kill(); } catch (_) {}
+  try { s.term.dispose(); } catch (_) {}
+  s.container.remove();
+}
+
+function restartShell() {
+  const serial = activeSerial;
+  const s = serial && shellSessions.get(serial);
+  if (!s || isShellMasked(serial)) return;
+  try { s.abort?.abort(); } catch (_) {}
+  const pty = s.pty;
+  s.pty = null; s.writer = null; s.ended = false;
+  try { pty?.kill(); } catch (_) {}
+  s.lineBuf = ''; s.tainted = false; s.busy = false;
+  s.term.write('\r\n\x1b[90m[Restarting shell...]\x1b[0m\r\n');
+  startShellPty(serial);
+  s.term.focus();
+}
+
+function clearShell() {
+  const s = activeSerial && shellSessions.get(activeSerial);
+  if (s) { s.term.clear(); s.term.focus(); }
+}
+
+// --- Shell mask: locked while a remote viewer controls this device ---
+// The host's terminal is covered and its input disabled the moment a viewer is granted
+// control of the device, so the host can't type into a device someone else is driving.
+// ONLY the controlling viewer can lift it (shellMask action, see handleShellMask) — or it
+// lifts by itself the instant that control session ends for ANY reason (viewer released,
+// host pressed Stop Control, viewer dropped/closed, device unplugged, share stopped):
+// every one of those paths already funnels through show/hideControlActiveBanner(), which
+// calls updateShellMask(), so there's no separate "connection dropped" code to keep in sync.
+function isShellMasked(serial) {
+  if (!remoteSession || remoteSession.role !== 'host' || !remoteSession.controlBySerial) return false;
+  const e = remoteSession.controlBySerial.get(serial);
+  return !!(e && !e.shellUnmasked);
+}
+
+function updateShellMask() {
+  const mask = document.getElementById('shell-mask');
+  const masked = !!activeSerial && isShellMasked(activeSerial);
+  if (mask) mask.classList.toggle('hidden', !masked);
+  for (const [serial, s] of shellSessions) {
+    const m = isShellMasked(serial);
+    s.term.options.disableStdin = m;
+    if (m) { try { s.term.blur(); } catch (_) {} }
+  }
+  if (!masked && activeSerial) {
+    const tab = document.getElementById('tab-shell');
+    if (tab && tab.classList.contains('active')) shellSessions.get(activeSerial)?.term.focus();
+  }
+}
+
+function handleShellMask(data, peerId) {
+  if (!remoteSession || remoteSession.role !== 'host') return;
+  const { serial, grantId, masked } = data || {};
+  const e = remoteSession.controlBySerial.get(serial);
+  if (!e || e.peerId !== peerId || e.grantId !== grantId) return;
+  e.shellUnmasked = masked === false;
+  updateShellMask();
+  debugLogPush(`remote (host): viewer ${e.shellUnmasked ? 'UNMASKED' : 'masked'} the host shell for ${serial}`, 'evt');
+}
+
+// Viewer side: the Remote Control tab's "Unmask Host Shell" button.
+function toggleHostShellMask() {
+  const entry = getActiveControlEntry();
+  if (!entry || !remoteSession.hostPeerId) return;
+  entry.hostShellMasked = !entry.hostShellMasked;
+  const serial = remoteSession.mirror.activeSerial;
+  try { remoteSession.actions.shellMask.send({ serial, grantId: entry.grantId, masked: entry.hostShellMasked }, { target: remoteSession.hostPeerId }); } catch (_) {}
+  updateHostShellMaskButton(entry);
+}
+
+function updateHostShellMaskButton(entry) {
+  const b = document.getElementById('btn-toggle-host-shell-mask');
+  if (!b) return;
+  if (!entry) { b.classList.add('hidden'); return; }
+  b.classList.remove('hidden');
+  b.textContent = entry.hostShellMasked ? '\u{1F512} Unmask Host Shell' : '\u{1F513} Mask Host Shell';
+}
+
+// --- Shell: typed-line tracking + `adb ...` interception ---
+// The device shell does the real line editing, so the browser never sees the finished
+// line. To spot `adb push ...` we mirror what the user types locally; anything that makes
+// the mirror unreliable (arrow keys/history, Tab-completion, other control keys, pasted
+// newlines) marks the line "tainted" and it's just sent through untouched.
+function handleShellData(serial, data) {
+  const s = shellSessions.get(serial);
+  if (!s || isShellMasked(serial)) return;
+  if (s.busy) { if (data === '\x03') { try { s.abort?.abort(); } catch (_) {} } return; }
+  if (!s.pty) { if (!s.starting && data.includes('\r')) { s.ended = false; startShellPty(serial); } return; }
+
+  if (data === '\r') {
+    const line = s.lineBuf.trim();
+    const intercept = !s.tainted && /^adb(\s|$)/.test(line);
+    s.lineBuf = ''; s.tainted = false;
+    if (intercept) { runAdbCommandInTerminal(serial, line); return; }
+  } else if (data === '\x7f') {
+    s.lineBuf = s.lineBuf.slice(0, -1);
+  } else if (data === '\x03' || data === '\x15' || data === '\x04') {
+    s.lineBuf = ''; s.tainted = false;
+  } else if (data.length >= 1 && data.charCodeAt(0) >= 0x20 && data.charCodeAt(0) !== 0x7f && !/[\r\n\x1b]/.test(data)) {
+    s.lineBuf += data;
+  } else {
+    s.tainted = true;
+  }
+  shellSend(serial, data);
+}
+
+function shellWords(line) {
+  const words = [];
+  let cur = '', quote = null, has = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === '\\' && quote === '"' && i + 1 < line.length) cur += line[++i];
+      else cur += c;
+    } else if (c === '"' || c === "'") { quote = c; has = true; }
+    else if (/\s/.test(c)) { if (cur || has) { words.push(cur); cur = ''; has = false; } }
+    else if (c === '\\' && /[ "']/.test(line[i + 1] || '')) { cur += line[++i]; }
+    else cur += c;
+  }
+  if (cur || has) words.push(cur);
+  return words;
+}
+
+function pickLocalFiles({ accept = '', multiple = false, signal } = {}) {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.multiple = multiple;
+    input.style.display = 'none';
+    document.body.appendChild(input);
+    let done = false;
+    const finish = (files) => { if (done) return; done = true; input.remove(); resolve(files); };
+    input.addEventListener('change', () => finish(Array.from(input.files || [])));
+    input.addEventListener('cancel', () => finish([]));
+    signal?.addEventListener('abort', () => finish([]));
+    input.click();
+  });
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
+}
+
+async function shellPushFile(sync, file, dest, out, signal) {
+  const t0 = performance.now();
+  let sent = 0, lastDraw = 0;
+  const counting = new TransformStream({
+    transform(chunk, ctl) {
+      if (signal.aborted) throw new Error('interrupted');
+      sent += chunk.length;
+      const now = performance.now();
+      if (now - lastDraw > 120) {
+        lastDraw = now;
+        out('\r\x1b[K[' + String(Math.floor(sent * 100 / Math.max(1, file.size))).padStart(3) + '%] ' + dest);
+      }
+      ctl.enqueue(chunk);
+    },
+  });
+  await sync.write({
+    filename: dest,
+    file: file.stream().pipeThrough(counting),
+    permission: 0o644,
+    mtime: Math.floor(file.lastModified / 1000),
+  });
+  const secs = Math.max(0.001, (performance.now() - t0) / 1000);
+  out('\r\x1b[K' + dest + ': 1 file pushed, 0 skipped. ' + (file.size / 1048576 / secs).toFixed(1) + ' MB/s (' + file.size + ' bytes in ' + secs.toFixed(3) + 's)\n');
+}
+
+async function runAdbCommandInTerminal(serial, line) {
+  const s = shellSessions.get(serial);
+  const info = connectedDevices.get(serial);
+  if (!s || !info) return;
+  s.busy = true;
+  const ac = new AbortController();
+  s.abort = ac;
+  const out = (t) => s.term.write(String(t).replace(/\r?\n/g, '\r\n'));
+  shellSend(serial, '\x15'); // wipe the typed text from the device's own line buffer/display
+  await new Promise((r) => setTimeout(r, 80));
+  let forward = '';
+  try {
+    const args = shellWords(line).slice(1);
+    const sub = args.shift();
+    if (sub === 'shell') {
+      // `adb shell <cmd>` from inside a device shell: just run <cmd> right here.
+      const rest = line.replace(/^adb\s+shell\s*/, '');
+      if (rest) forward = rest; else out('Already inside a device shell.\n');
+    } else {
+      out(line + '\n');
+      if (sub === 'push') {
+        const pos = args.filter((a) => !a.startsWith('-'));
+        if (pos.length < 2) throw new Error('usage: adb push <local> <remote>');
+        const remote = pos[pos.length - 1];
+        const locals = pos.slice(0, -1);
+        out('\x1b[90m(browsers can\'t read a typed local path — choose the file' + (locals.length > 1 ? 's' : '') + ' for "' + locals.join(', ') + '" in the picker)\x1b[0m\n');
+        const files = await pickLocalFiles({ multiple: locals.length > 1, signal: ac.signal });
+        if (!files.length) throw new Error('no file selected');
+        const sync = await info.adb.sync();
+        try {
+          const isDir = remote.endsWith('/') || await sync.isDirectory(remote);
+          if (files.length > 1 && !isDir) throw new Error(remote + ': not a directory');
+          for (const f of files) {
+            const dest = isDir ? remote.replace(/\/+$/, '') + '/' + f.name : remote;
+            await shellPushFile(sync, f, dest, out, ac.signal);
+          }
+        } finally { await sync.dispose(); }
+      } else if (sub === 'pull') {
+        const pos = args.filter((a) => !a.startsWith('-'));
+        if (pos.length < 1) throw new Error('usage: adb pull <remote> [local]');
+        const remote = pos[0];
+        const localName = (pos[1] || '').split(/[\\/]/).filter(Boolean).pop() || remote.split('/').filter(Boolean).pop() || 'pulled-file';
+        const sync = await info.adb.sync();
+        try {
+          if (await sync.isDirectory(remote)) throw new Error(remote + ': pulling directories is not supported in the web terminal');
+          let size = 0;
+          try { size = Number((await sync.lstat(remote)).size || 0); } catch (_) {}
+          const t0 = performance.now();
+          const chunks = [];
+          let got = 0, lastDraw = 0;
+          const reader = sync.read(remote).getReader();
+          for (;;) {
+            if (ac.signal.aborted) throw new Error('interrupted');
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            got += value.length;
+            const now = performance.now();
+            if (now - lastDraw > 120) { lastDraw = now; out('\r\x1b[K[' + (size ? String(Math.floor(got * 100 / size)).padStart(3) + '%' : fmtBytes(got)) + '] ' + remote); }
+          }
+          const blob = new Blob(chunks, { type: 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = localName; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+          const secs = Math.max(0.001, (performance.now() - t0) / 1000);
+          out('\r\x1b[K' + remote + ': 1 file pulled, 0 skipped. ' + (got / 1048576 / secs).toFixed(1) + ' MB/s (' + got + ' bytes in ' + secs.toFixed(3) + 's)\nSaved by the browser as "' + localName + '" in your Downloads folder.\n');
+        } finally { await sync.dispose(); }
+      } else if (sub === 'install') {
+        const flags = args.filter((a) => /^-(r|d|g|t|l|s)$/.test(a));
+        out('\x1b[90m(choose the .apk in the picker)\x1b[0m\n');
+        const files = await pickLocalFiles({ accept: '.apk', signal: ac.signal });
+        if (!files.length) throw new Error('no file selected');
+        const f = files[0];
+        const dest = '/data/local/tmp/' + f.name.replace(/[^\w.\-]/g, '_');
+        const sync = await info.adb.sync();
+        try { await shellPushFile(sync, f, dest, out, ac.signal); } finally { await sync.dispose(); }
+        out('Performing Install\n');
+        try {
+          const res = await adbShellTimed(info.adb, 'pm install ' + flags.join(' ') + ' ' + shQuote(dest) + ' 2>&1', 180000);
+          out(res.trim() + '\n');
+        } finally { try { await info.adb.rm(dest, { force: true }); } catch (_) {} }
+      } else if (sub === 'devices') {
+        out('List of devices attached\n');
+        for (const k of connectedDevices.keys()) out(k + '\tdevice\n');
+      } else {
+        out('adb: "' + (sub || '') + '" is not supported in the web terminal.\nSupported: push, pull, install, devices, shell <cmd>.\nEverything else is a normal device command — type it without the "adb" prefix.\n');
+      }
+    }
+  } catch (err) {
+    out('\r\x1b[K\x1b[31madb: ' + String((err && err.message) || err) + '\x1b[0m\n');
+  } finally {
+    s.busy = false;
+    s.abort = null;
+    if (s.pty) shellSend(serial, forward ? forward + '\r' : '\r'); // device prints a fresh prompt (or runs the forwarded command)
+  }
+}
 
 // --- Shell: Tab-key path completion (shared engine, host + viewer) ---
 // Operates on whatever path-looking word sits immediately before the caret.
@@ -5587,23 +5935,6 @@ async function runTabCompletion(input, listDir) {
   }
 }
 
-async function completeShellPath(input) {
-  if (!activeSerial) return;
-  const info = connectedDevices.get(activeSerial);
-  if (!info) return;
-  const cwd = dataCache.cwdBySerial?.[activeSerial] || null;
-  await runTabCompletion(input, async (dir) => {
-    const raw = await adbShellTimed(info.adb, wrapWithCwdTracking(cwd, 'ls -1Ap ' + shQuote(dir)), 6000);
-    const { text } = extractCwdMarker(raw);
-    return text.split('\n').map(s => s.trim()).filter(Boolean);
-  });
-}
-
-function handleShellKeydown(event) {
-  if (event.key === 'Enter') { runShell(); return; }
-  if (event.key === 'Tab') { event.preventDefault(); completeShellPath(event.target); }
-}
-
 // --- Remote Shell: host executes on behalf of a remote viewer ---
 // No approval gate: the share link itself is the authorization boundary (whoever has
 // it can already see live device state and, once connected, run commands) — a
@@ -5636,13 +5967,9 @@ async function executeRemoteShell(peerId, { requestId, serial, command }) {
     const raw = await adbShellTimed(info.adb, wrapWithCwdTracking(cwd, command), 20000);
     const { text: output, cwd: newCwd } = extractCwdMarker(raw);
     if (newCwd) remoteSession.viewerCwd.set(cwdKey, newCwd);
-    const entry = '[remote] ' + (newCwd || cwd || '/') + ' $ ' + command + '\n' + output + '\n';
-    if (!dataCache.shellBySerial) dataCache.shellBySerial = {};
-    dataCache.shellBySerial[serial] = (dataCache.shellBySerial[serial] || '') + entry;
-    if (activeSerial === serial) {
-      const outEl = document.getElementById('shell-output');
-      if (outEl) { outEl.textContent += entry; outEl.scrollTop = outEl.scrollHeight; }
-    }
+    // Not echoed into the host's own terminal anymore: that's a live device PTY now, and
+    // injecting text into its screen would corrupt whatever the host is typing.
+    debugLogPush(`remote (host): viewer ran on ${serial}: ${command}`, 'evt');
     remoteSession.actions.cmdResponse.send({ requestId, ok: true, output, cwd: newCwd || cwd || '/' }, { target: peerId });
   } catch (err) {
     remoteSession.actions.cmdResponse.send({ requestId, ok: false, error: String(err.message || err) }, { target: peerId });
@@ -5923,6 +6250,7 @@ function switchTab(tabEl, contentId) {
   tabEl.classList.add('active');
   tabEl.parentElement.parentElement.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
   document.getElementById(contentId).classList.add('active');
+  if (contentId === 'tab-shell') showActiveShell();
 }
 function copyPanel(id) { navigator.clipboard.writeText(document.getElementById(id).innerText); }
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
@@ -6194,7 +6522,6 @@ window.connectAdbBridge = connectAdbBridge;
 window.disconnectDevice = disconnectDevice;
 window.disconnectOne = disconnectOne;
 window.switchTab = switchTab;
-window.runShell = runShell;
 
 window.copyPanel = copyPanel;
 window.showADBReleaseDialog = showADBReleaseDialog;
@@ -6206,8 +6533,6 @@ window.changeFontSize = changeFontSize;
 window.renderProperties = renderProperties;
 window.renderFeatures = renderFeatures;
 window.renderPackages = renderPackages;
-window.clearShell = clearShell;
-window.focusShellInput = focusShellInput;
 window.focusViewerShellInput = focusViewerShellInput;
 window.connectAvailable = connectAvailable;
 window.showHelpModal = showHelpModal;
@@ -6219,7 +6544,6 @@ window.stopShareSession = stopShareSession;
 window.leaveRemoteSession = leaveRemoteSession;
 window.sendRemoteCommand = sendRemoteCommand;
 window.clearViewerShell = clearViewerShell;
-window.handleShellKeydown = handleShellKeydown;
 window.handleViewerShellKeydown = handleViewerShellKeydown;
 window.requestControl = requestControl;
 window.releaseControl = releaseControl;
@@ -6236,6 +6560,9 @@ window.sendControlRotateTo = sendControlRotateTo;
 window.installApk = installApk;
 window.requestScreenshot = requestScreenshot;
 window.requestLongScreenshot = requestLongScreenshot;
+window.clearShell = clearShell;
+window.restartShell = restartShell;
+window.toggleHostShellMask = toggleHostShellMask;
 window.refreshRKP = refreshRKP;
 
 // --- RKP: Google-connectivity + Android 15 generic HAL-based checks ---
@@ -6506,8 +6833,4 @@ async function refreshRKP() {
   pushTabHtml('rkp', 'rkp-output');
 }
 
-function clearShell() {
-  const el = document.getElementById('shell-output');
-  if (el) el.textContent = '';
-}
 
