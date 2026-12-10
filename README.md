@@ -18,7 +18,7 @@ Browser-based Android device inspector using WebUSB. Connect your Android device
 - **JSON Export** — matches CTS `DeviceInfo.deviceinfo.json` schema exactly
 - **Device Nicknames** — persistent nicknames for your devices
 - **Font Size Control** — adjustable text scaling
-- **Remote Session (Share)** — generate a link so someone else can view a device's status, and (with your approval) run shell commands or take live screen/input control, from anywhere. Needs a relay access token (the private Pi relay issues them).
+- **Remote Session (Share)** — generate a link so someone else can view a device's status, and (with your approval) run shell commands or take live screen/input control, from anywhere. The Share button appears only while Zebra devices are connected, and it needs a relay access token (the private Pi relay issues them).
 - **Export All (HTML)** — combined, tabbed snapshot of Properties/Features/Packages/Attestation/RKP as one standalone file
 
 ## Requirements

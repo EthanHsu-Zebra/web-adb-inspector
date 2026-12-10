@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.47.0';
+const APP_VERSION = '1.48.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -1114,6 +1114,7 @@ function renderDeviceList() {
     welcome.classList.remove('hidden');
     availSection.classList.add('hidden');
     updateBulkBars();
+    updateShareButtonVisibility();
     return;
   }
   welcome.classList.add('hidden');
@@ -1175,7 +1176,38 @@ function renderDeviceList() {
     }
   }
   updateBulkBars();
+  updateShareButtonVisibility();
   if (remoteSession && remoteSession.role === 'host') broadcastDeviceState();
+}
+
+// Share button gating: the button is shown only while at least one device is connected AND every
+// connected device is a Zebra device (matched case-insensitively on the manufacturer property
+// captured at connect time, `_manufacturer`). There is no per-browser override and no remote
+// rollout switch any more (both were removed in v1.47.0/v1.48.0) — the relay is a private Pi.
+function isZebraDevice(info) {
+  const m = (info && info._manufacturer || '').toLowerCase();
+  return m.includes('zebra');
+}
+
+function allConnectedDevicesAreZebra() {
+  if (connectedDevices.size === 0) return false;
+  for (const info of connectedDevices.values()) {
+    if (!isZebraDevice(info)) return false;
+  }
+  return true;
+}
+
+let _lastShareButtonVisible = null; // null = not yet evaluated, so the first real state always logs
+
+function updateShareButtonVisibility() {
+  const btn = document.getElementById('btn-share');
+  if (!btn) return;
+  const visible = allConnectedDevicesAreZebra();
+  btn.classList.toggle('hidden', !visible);
+  if (visible !== _lastShareButtonVisible) {
+    _lastShareButtonVisible = visible;
+    debugLogPush(`Share button ${visible ? 'SHOWN' : 'HIDDEN'} (allDevicesZebra=${visible}, connectedCount=${connectedDevices.size})`, visible ? 'ok' : 'warn');
+  }
 }
 
 function toggleDeviceSelection(kind, serial) {
