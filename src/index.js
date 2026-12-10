@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.44.0';
+const APP_VERSION = '1.45.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -151,7 +151,7 @@ function setDebugFilter(q) {
   updateDebugCount();
 }
 const DEBUG_PRESETS = {
-  video: 'video gap|late/duplicate|decoder rejected|keyframe|uplink backlog|scrcpy',
+  video: 'video stats|video gap|late/duplicate|decoder rejected|video config|video size|keyframe|uplink backlog|scrcpy',
   problems: '[WARN]|[ERR]',
   remote: 'remote (host)|remote (viewer)',
 };
@@ -2571,10 +2571,18 @@ async function startScrcpySession(peerId, serial, grantId, qualityKey) {
 
     const reader = videoStream.stream.getReader();
     let lastBacklogLog = 0;
+    let hw = { start: performance.now(), pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
     while (true) {
       const { done, value: packet } = await reader.read();
       if (done || !isCurrent()) break;
       const nowMs = performance.now();
+      hw.pkts++; hw.bytes += packet.data.length; if (packet.keyframe) hw.keys++; if (packet.data.length > hw.maxPkt) hw.maxPkt = packet.data.length;
+      if (nowMs - hw.start >= 10000) {
+        const secs = (nowMs - hw.start) / 1000;
+        const cs = remoteSession?.controlBySerial?.get(serial);
+        debugLogPush(`remote (host): video stats ${serial}: ${(hw.pkts / secs).toFixed(1)} pkt/s, ${Math.round(hw.bytes * 8 / secs / 1000)} kbps, keyframes=${hw.keys}, max packet ${Math.round(hw.maxPkt / 1024)} KB, lastSeq=${cs ? cs.seq : '?'}, source ${videoStream.width || cs?.scrcpyVideoWidth || '?'}x${videoStream.height || cs?.scrcpyVideoHeight || '?'}, preset=${preset.label} (${preset.maxSize}px, ${preset.maxFps}fps, ${Math.round(preset.videoBitRate / 1000)} kbps target)`, 'evt');
+        hw = { start: nowMs, pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
+      }
       if (nowMs - lastBacklogLog > 3000) {
         lastBacklogLog = nowMs;
         const backlog = remoteSession?.actions?._fallback?.bufferedAmount?.() || 0;
@@ -4149,6 +4157,17 @@ function handleScrcpyVideo(data) {
   }
   entry.lastAppliedSeq = data.seq;
   vs.pkts++;
+  const approxBytes = Math.floor((data.data ? data.data.length : 0) * 0.75);
+  vs.win = vs.win || { start: performance.now(), pkts: 0, bytes: 0, keys: 0, maxPkt: 0 };
+  vs.win.pkts++; vs.win.bytes += approxBytes; if (data.keyframe) vs.win.keys++; if (approxBytes > vs.win.maxPkt) vs.win.maxPkt = approxBytes;
+  if (data.type === 'configuration') debugLogPush(`remote (viewer): video config packet received for ${serial} (${approxBytes} B, seq=${data.seq}, ${data.w || '?'}x${data.h || '?'})`, 'evt');
+  const winMs = performance.now() - vs.win.start;
+  if (winMs >= 10000) {
+    const cv = document.getElementById('control-screen-canvas');
+    const secs = winMs / 1000;
+    debugLogPush(`remote (viewer): video stats ${serial}: ${(vs.win.pkts / secs).toFixed(1)} pkt/s, ${Math.round(vs.win.bytes * 8 / secs / 1000)} kbps, keyframes=${vs.win.keys}, max packet ${Math.round(vs.win.maxPkt / 1024)} KB, lastSeq=${data.seq}, stream ${data.w || '?'}x${data.h || '?'}, canvas ${cv ? cv.width + 'x' + cv.height + ' shown at ' + cv.clientWidth + 'x' + cv.clientHeight : 'n/a'}, totals: gaps=${vs.gaps} lost=${vs.lost} late=${vs.late} decErr=${vs.decodeErrors} resyncs=${vs.resyncs}`, 'evt');
+    vs.win = null;
+  }
   if (data.w) entry.lastFrameW = data.w;
   if (data.h) entry.lastFrameH = data.h;
   entry.useScrcpy = true;
@@ -4169,6 +4188,7 @@ function handleScrcpyVideo(data) {
       entry.decoder.sizeChanged(({ width, height }) => {
         if (width) entry.lastFrameW = width;
         if (height) entry.lastFrameH = height;
+        debugLogPush(`remote (viewer): video size changed for ${serial}: ${width}x${height}`, 'evt');
       });
       entry.decoderWriter = entry.decoder.writable.getWriter();
     } catch (err) {
