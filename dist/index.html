@@ -95,6 +95,13 @@
   }
   .badge.ok { background: rgba(50,215,75,0.15); color: var(--green); }
   .badge.err { background: rgba(255,69,58,0.15); color: var(--red); }
+  /* Native <select> popups ignore the page's dark theme (white list on a dark page, with
+     the light --text colour -> unreadable). color-scheme makes the browser draw the popup
+     in its dark variant; the explicit option colours cover browsers that don't. */
+  select { color-scheme: dark; }
+  select.btn { background-color: var(--surface-2); color: var(--text); border: 1px solid var(--border); cursor: pointer; }
+  select option, select optgroup { background-color: var(--surface-2); color: var(--text); }
+  select option:checked, select option:hover { background-color: var(--accent); color: #fff; }
   .btn {
     background: var(--accent);
     color: #fff;
@@ -728,7 +735,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121003">
+<link rel="stylesheet" href="bundle.css?v=2026121004">
 </head>
 <body>
 
@@ -1024,6 +1031,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121003"></script>
+<script type="module" src="bundle.js?v=2026121004"></script>
 </body>
 </html>
