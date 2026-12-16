@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.48.0';
+const APP_VERSION = '1.49.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -87,7 +87,7 @@ const REMOTE_RELAY_URLS = ['wss://ethanpi.taila6c3d0.ts.net'];
 const VIEWER_HEARTBEAT_MS = 8000;
 const VIEWER_STALE_MS = 25000;
 let remoteSession = null;
-function isViewerMode() { return !!(remoteSession && remoteSession.role === 'viewer'); }
+function isViewerMode() { return !!(remoteSession && (remoteSession.role === 'viewer' || remoteSession.role === 'observer')); }
 // host:   { role:'host', room, roomId, password, viewers:Map<peerId,lastSeenAt>,
 //           actions:{hello,devicePush,cmdRequest,cmdResponse,bye} }
 // viewer: { role:'viewer', room, roomId, password, hostPeerId:null,
@@ -1741,7 +1741,7 @@ function makeRemoteActions(roomId, password, label, relayToken) {
     'controlRequest', 'controlResponse', 'controlRelease', 'controlRevoked', 'screenFrame', 'scrcpyVideo', 'scrcpyAudio', 'inputEvent', 'orientationStatus',
     'apkTransferStart', 'apkTransferChunk', 'apkTransferEnd', 'apkInstallResult',
     'screenshotRequest', 'screenshotResult', 'longScreenshotRequest', 'longScreenshotProgress', 'longScreenshotResult',
-    'viewerHeartbeat', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
+    'viewerHeartbeat', 'observerStatus', 'termOpen', 'termData', 'termResize', 'termClose', 'fileCtl', 'fileChunk']) actions[name] = wrap(name);
   actions._fallback = fallback;
   actions._sessionId = sessionId;
   return actions;
@@ -1951,6 +1951,7 @@ async function startShareSessionWithToken(relayToken, tokenName) {
 async function stopShareSession() {
   if (!remoteSession || remoteSession.role !== 'host') return;
   if (remoteSession.viewerPruneInterval) clearInterval(remoteSession.viewerPruneInterval);
+  await closeObserver(false);
   try { remoteSession.actions.bye.send({ reason: 'host_stopped' }); } catch (_) {}
   closeTermSessionsWhere(() => true, 'Host stopped sharing', false);
   closeFileOpsWhere(() => true, 'Host stopped sharing');
@@ -2141,7 +2142,10 @@ function registerViewerPresence(ctxPeerId, data) {
 function handleViewerHello(data, peerId) {
   if (!remoteSession || remoteSession.role !== 'host') return;
   debugLogPush(`remote viewer hello: peerId=${peerId}`, 'evt');
+  const firstHello = !!remoteSession.obs && !(remoteSession.viewerLabels && remoteSession.viewerLabels.has(peerId));
   registerViewerPresence(peerId, data);
+  if (firstHello) obsEmit(viewerLabel(peerId), 'viewer', 'joined the session');
+  if (remoteSession.obs && remoteSession.obs.presence.size) { try { remoteSession.actions.observerStatus.send({ count: remoteSession.obs.presence.size }); } catch (_) {} }
   try { remoteSession.actions.devicePush.send(buildDeviceSnapshot(), { target: peerId }); } catch (_) {}
   // pushTabHtml() only fires on a fresh fetch (device selection, or a manual CSR/probe
   // click) for whichever device is CURRENTLY active — a viewer joining after the host
@@ -2184,6 +2188,7 @@ function handlePeerLeaveHost(peerId) {
   // sessionId-keyed entry, instead of leaving that half behind until it goes stale.
   const alias = remoteSession.peerAliases.get(peerId);
   if (alias) { remoteSession.viewers.delete(alias); remoteSession.peerAliases.delete(peerId); }
+  if (remoteSession.obs && remoteSession.viewerLabels && remoteSession.viewerLabels.has(peerId)) obsEmit(viewerLabel(peerId), 'viewer', 'left the session');
   closeTermSessionsWhere((t) => t.peerId === peerId || (alias && t.peerId === alias), 'viewer left', false);
   closeFileOpsWhere((o) => o.peerId === peerId || (alias && o.peerId === alias), 'viewer left');
   // They're already gone — no point sending controlRevoked, just clean up locally.
@@ -2257,6 +2262,7 @@ function handleControlRequest(data, peerId) {
   }
   const wasEmpty = remoteSession.controlRequestQueue.length === 0;
   remoteSession.controlRequestQueue.push({ peerId, serial, requestId, supportsWebCodecs: supportsWebCodecs !== false, quality: chosenQuality });
+  if (remoteSession.obs) obsEmit(viewerLabel(peerId), 'control', 'requested screen control of ' + obsDeviceName(serial));
   if (wasEmpty) showControlRequestPrompt();
 }
 
@@ -2321,6 +2327,7 @@ function grantControlRequest() {
         }
       }, 1200);
       showControlActiveBanner();
+      if (remoteSession.obs) obsEmit(viewerLabel(peerId), 'control', 'was granted screen control of ' + obsDeviceName(serial));
       debugLogPush(`remote (host): granted control of ${serial} to peerId=${peerId} (scrcpy=${wantScrcpy}, quality=${chosenQuality})`, 'ok');
       if (wantScrcpy) {
         startScrcpySession(peerId, serial, grantId, chosenQuality);
@@ -2340,6 +2347,7 @@ function denyControlRequest() {
   hideControlRequestPrompt();
   if (next) {
     try { remoteSession.actions.controlResponse.send({ requestId: next.requestId, granted: false, serial: next.serial, reason: 'Denied by host' }, { target: next.peerId }); } catch (_) {}
+    if (remoteSession.obs) obsEmit(viewerLabel(next.peerId), 'control', 'screen control request denied by the host');
   }
   if (remoteSession.controlRequestQueue.length) showControlRequestPrompt();
 }
@@ -2355,6 +2363,7 @@ function stopControlSession(serial, reason) {
   try { remoteSession.actions.controlRevoked.send({ serial, grantId: entry.grantId, reason: reason || 'Stopped by host' }, { target: entry.peerId }); } catch (_) {}
   remoteSession.controlBySerial.delete(serial);
   showControlActiveBanner();
+  if (remoteSession.obs) obsEmit(viewerLabel(entry.peerId), 'control', 'screen control of ' + obsDeviceName(serial) + ' ended (' + (reason || 'stopped by host') + ')');
   debugLogPush(`remote (host): control session ended for ${serial} (${reason || 'stopped by host'})`, 'warn');
 }
 
@@ -2368,6 +2377,7 @@ function handleControlRelease(data, peerId) {
   // Viewer already knows it released control — no need to echo controlRevoked back.
   remoteSession.controlBySerial.delete(serial);
   showControlActiveBanner();
+  if (remoteSession.obs) obsEmit(viewerLabel(peerId), 'control', 'released screen control of ' + obsDeviceName(serial));
   debugLogPush(`remote (host): viewer released control of ${serial}`, 'evt');
 }
 
@@ -3582,6 +3592,10 @@ function showShareModal() {
     '<div style="font-size:12px;color:var(--muted);margin-bottom:16px;">' +
     (remoteSession.tokenName ? ('Token: <strong style="color:var(--text);">' + esc(remoteSession.tokenName) + '</strong> &middot; ') : '') +
     'Connected viewers: <span id="share-viewer-count">0</span></div>' +
+    '<div style="margin:0 0 14px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;">' +
+    '<div style="font-weight:600;margin-bottom:4px;">&#128065; Administrator observer (read-only)</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:8px;">Lets an administrator WATCH the viewers\' shell sessions and file/adb activity live. Observers cannot type or control anything, and cannot read or join the real session (separate room, separate key). Every viewer sees a banner while an observer is connected.</div>' +
+    '<div id="observer-link-area"></div></div>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">' +
     '<button class="btn btn-sm" id="share-token-btn" title="Change or update Pi Relay Access Token">Change Token</button>' +
     '<button class="btn btn-sm" id="share-regen-btn">Regenerate Link</button>' +
@@ -3604,6 +3618,7 @@ function showShareModal() {
   document.getElementById('share-stop-btn').onclick = () => stopShareSession();
   document.getElementById('share-close-btn').onclick = () => hideShareModal();
   updateShareModalViewerCount();
+  renderObserverSection();
 }
 
 function hideShareModal() {
@@ -3626,6 +3641,7 @@ function updateShareModalViewerCount() {
 function showHostShareBanner() {
   document.getElementById('host-share-banner')?.classList.remove('hidden');
   updateShareModalViewerCount();
+  updateObserverUi();
 }
 
 function hideHostShareBanner() {
@@ -3635,6 +3651,13 @@ function hideHostShareBanner() {
 // --- Remote Session: Viewer ---
 function initRemoteViewerIfLinked() {
   const hash = location.hash || '';
+  const obm = hash.match(/(?:^#|&)obs=([^&]+)/);
+  const okm = hash.match(/&ok=([^&]+)/);
+  if (obm && okm) {
+    const otm = hash.match(/&ot=([^&]+)/);
+    joinAsObserver(decodeURIComponent(obm[1]), decodeURIComponent(okm[1]), otm ? decodeURIComponent(otm[1]) : '');
+    return true;
+  }
   const rm = hash.match(/room=([^&]+)/);
   const km = hash.match(/key=([^&]+)/);
   if (!rm || !km) return false;
@@ -3673,6 +3696,10 @@ function joinAsViewer(roomId, password, relayToken) {
       return;
     }
     renderMirrorDeviceList(data);
+  };
+  actions.observerStatus.onMessage = (data, ctx) => {
+    if (ctx.peerId !== remoteSession.hostPeerId) return;
+    handleObserverStatus(data);
   };
   actions.termData.onMessage = (data, ctx) => {
     if (ctx.peerId !== remoteSession.hostPeerId) return;
@@ -5976,6 +6003,7 @@ function hostPushStart(data, peerId) {
   const op = { id, peerId, serial, kind: 'push', total, consumed: 0, buf: new Map(), wake: null, closed: false, why: '' };
   remoteSession.fileOps.set(id, op);
   debugLogPush(`remote (host): push from peerId=${peerId} -> ${serial}:${dest} (${name}, ${size} bytes)`, 'evt');
+  if (remoteSession.obs) obsEmit(viewerLabel(peerId), 'file', `push ${name} (${size} bytes) → ${dest}`);
   const stream = new ReadableStream({
     async pull(controller) {
       for (;;) {
@@ -5999,8 +6027,10 @@ function hostPushStart(data, peerId) {
     try {
       await hostPushStream(info.adb, stream, dest, Number.isFinite(mtime) ? mtime : Math.floor(Date.now() / 1000));
       fileSendCtl(op, 'done', { ok: true, bytes: size });
+      if (remoteSession?.obs) obsEmit(viewerLabel(peerId), 'file', `push finished: ${dest}`);
     } catch (err) {
       fileSendCtl(op, 'done', { ok: false, error: String((err && err.message) || err) });
+      if (remoteSession?.obs) obsEmit(viewerLabel(peerId), 'file', `push failed: ${dest} (${String((err && err.message) || err)})`);
     } finally { remoteSession?.fileOps?.delete(id); }
   })();
 }
@@ -6027,6 +6057,7 @@ async function hostPullStart(data, peerId) {
   if (countFileOps(peerId) >= FILE_MAX_OPS_PER_VIEWER) return bad('Too many transfers in progress');
   remoteSession.fileOps.set(id, op);
   debugLogPush(`remote (host): pull by peerId=${peerId} <- ${serial}:${path}`, 'evt');
+  if (remoteSession.obs) obsEmit(viewerLabel(peerId), 'file', `pull ${path}`);
   let sync = null;
   try {
     sync = await info.adb.sync();
@@ -6061,8 +6092,10 @@ async function hostPullStart(data, peerId) {
     }
     if (pending.length) await sendChunk(pending);
     fileSendCtl(op, 'pullEnd', { total: op.sent });
+    if (remoteSession?.obs) obsEmit(viewerLabel(peerId), 'file', `pull finished: ${path}`);
   } catch (err) {
     if (!op.closed) fileSendCtl(op, 'done', { ok: false, error: String((err && err.message) || err) });
+    if (remoteSession?.obs) obsEmit(viewerLabel(peerId), 'file', `pull failed: ${path} (${String((err && err.message) || err)})`);
   } finally {
     try { await sync?.dispose(); } catch (_) {}
     setTimeout(() => remoteSession?.fileOps?.delete(id), 5000);
@@ -6074,8 +6107,10 @@ async function hostExecRequest(data, peerId) {
   const reply = (extra) => { try { remoteSession.actions.fileCtl.send({ kind: 'execResult', id, ...extra }, { target: peerId }); } catch (_) {} };
   if (!Array.isArray(args) || args.length > 8) return reply({ ok: false, error: 'Bad arguments' });
   debugLogPush(`remote (host): adb ${name} ${args.join(' ')} requested by peerId=${peerId} for ${serial}`, 'evt');
-  try { reply({ ok: true, output: String(await hostExec(serial, name, args)) }); }
-  catch (err) { reply({ ok: false, error: String((err && err.message) || err) }); }
+  const who = remoteSession?.obs ? viewerLabel(peerId) : '';
+  const cmdText = ('adb ' + name + ' ' + args.join(' ')).trim();
+  try { const output = String(await hostExec(serial, name, args)); reply({ ok: true, output }); obsEmit(who, 'adb', cmdText + ' → ok'); }
+  catch (err) { const msg = String((err && err.message) || err); reply({ ok: false, error: msg }); obsEmit(who, 'adb', cmdText + ' → failed: ' + msg); }
 }
 
 // ---- viewer backend: asks the host to do it ----
@@ -6310,6 +6345,398 @@ function shellAdbMenu(sel) {
   if (target) target.run('adb ' + cmd);
 }
 
+// =====================================================================
+// Observer (administrator) mode — read-only live view of what viewers do
+// =====================================================================
+// The host's browser already runs every viewer's shell PTY and executes every adb/file command,
+// so it can mirror all of that to a third party. The mirror travels in a SEPARATE relay room:
+// its own room id, its own encryption key and its own relay ticket (locked by the relay to that
+// one topic). An observer therefore has NO access to the real session room — it can't read the
+// viewers' traffic, can't send commands, can't take control — it only ever receives what the host
+// chooses to publish into the observer room, and the host ignores everything an observer sends
+// except a presence "hello"/"bye". Transparency: every viewer sees a banner (observerStatus) and the
+// host sees a count + the Debug console logs joins/leaves.
+const OBS_BACKLOG_BYTES = 64 * 1024;
+const OBS_MAX_EVENTS = 200;
+const OBS_STALE_MS = 25000;
+
+function viewerLabel(peerId) {
+  if (!remoteSession.viewerLabels) remoteSession.viewerLabels = new Map();
+  let l = remoteSession.viewerLabels.get(peerId);
+  if (!l) { l = 'Viewer ' + (remoteSession.viewerLabels.size + 1) + ' (' + String(peerId).slice(0, 6) + ')'; remoteSession.viewerLabels.set(peerId, l); }
+  return l;
+}
+
+function obsDeviceName(serial) {
+  const i = connectedDevices.get(serial);
+  return (i && i._displayName) || serial;
+}
+
+function obsSend(kind, data, target) {
+  const o = remoteSession?.obs;
+  if (!o) return;
+  try { o.channel.send({ action: 'obs', from: o.sessionId, target, data: { kind, ...data } }); } catch (_) {}
+}
+
+// Activity feed entry (shell opened, adb root, push/pull, screen control, viewer joined...). Kept
+// in a ring so an observer who joins late is caught up.
+function obsEmit(label, kind, text) {
+  const o = remoteSession?.obs;
+  if (!o) return;
+  const ev = { ts: Date.now(), label, kind, text };
+  o.events.push(ev);
+  if (o.events.length > OBS_MAX_EVENTS) o.events.shift();
+  if (o.presence.size) obsSend('event', { ev });
+}
+
+function obsEnsureTerm(t) {
+  if (t.obsSeq === undefined) { t.obsSeq = 0; t.obsBacklog = new Uint8Array(0); t.label = viewerLabel(t.peerId); }
+}
+
+function obsTermOpened(t) {
+  const o = remoteSession?.obs;
+  if (!o) return;
+  obsEnsureTerm(t);
+  obsEmit(t.label, 'shell', 'opened a shell on ' + obsDeviceName(t.serial));
+  if (o.presence.size) obsSend('termOpen', { sessionId: t.sessionId, label: t.label, serial: t.serial, deviceName: obsDeviceName(t.serial), rows: t.rows, cols: t.cols, fresh: true });
+}
+
+function obsMirrorOutput(t, bytes) {
+  const o = remoteSession?.obs;
+  if (!o) return;
+  obsEnsureTerm(t);
+  const all = new Uint8Array(t.obsBacklog.length + bytes.length);
+  all.set(t.obsBacklog, 0); all.set(bytes, t.obsBacklog.length);
+  t.obsBacklog = all.length > OBS_BACKLOG_BYTES ? all.slice(all.length - OBS_BACKLOG_BYTES) : all;
+  if (!o.presence.size) return;
+  for (let i = 0; i < bytes.length; i += TERM_PIECE_BYTES) {
+    obsSend('termData', { sessionId: t.sessionId, seq: ++t.obsSeq, data: uint8ToBase64(bytes.subarray(i, i + TERM_PIECE_BYTES)) });
+  }
+}
+
+function obsTermResized(t, rows, cols) {
+  t.rows = rows; t.cols = cols;
+  if (remoteSession?.obs?.presence.size) obsSend('termResize', { sessionId: t.sessionId, rows, cols });
+}
+
+function obsTermClosed(t, reason) {
+  if (!remoteSession?.obs) return;
+  obsEnsureTerm(t);
+  obsEmit(t.label, 'shell', 'shell closed' + (reason ? ' (' + reason + ')' : ''));
+  if (remoteSession.obs.presence.size) obsSend('termClose', { sessionId: t.sessionId, reason: reason || '' });
+}
+
+// ---- host: observer presence ----
+function handleObsEnvelope(env) {
+  const o = remoteSession?.obs;
+  if (!o || !env || env.action !== 'obs' || !env.data || typeof env.from !== 'string') return;
+  const kind = env.data.kind;
+  if (kind === 'hello') {
+    const isNew = !o.presence.has(env.from);
+    o.presence.set(env.from, Date.now());
+    if (isNew) obsObserverJoined(env.from);
+  } else if (kind === 'bye') {
+    if (o.presence.delete(env.from)) obsObserversChanged('left');
+  }
+  // Anything else an observer sends is deliberately ignored: observers are read-only.
+}
+
+function obsObserverJoined(from) {
+  const o = remoteSession.obs;
+  obsSend('state', { devices: Array.from(connectedDevices.values()).map((i) => i._displayName || ''), startedAt: o.startedAt }, from);
+  obsSend('events', { events: o.events.slice() }, from);
+  for (const t of (remoteSession.termSessions ? remoteSession.termSessions.values() : [])) {
+    obsEnsureTerm(t);
+    obsSend('termOpen', { sessionId: t.sessionId, label: t.label, serial: t.serial, deviceName: obsDeviceName(t.serial), rows: t.rows, cols: t.cols, fresh: false }, from);
+    obsSend('termSnapshot', { sessionId: t.sessionId, nextSeq: t.obsSeq + 1, data: uint8ToBase64(t.obsBacklog) }, from);
+  }
+  obsObserversChanged('joined');
+}
+
+function obsObserversChanged(what) {
+  const o = remoteSession.obs;
+  const n = o.presence.size;
+  updateObserverUi();
+  try { remoteSession.actions.observerStatus.send({ count: n }); } catch (_) {}
+  obsEmit('Observer', 'observer', 'an observer ' + what + ' (' + n + ' watching)');
+  debugLogPush(`remote (host): observer ${what} — ${n} observer(s) watching`, 'warn');
+}
+
+function obsPrune() {
+  const o = remoteSession?.obs;
+  if (!o) return;
+  let changed = false;
+  for (const [from, seen] of Array.from(o.presence)) {
+    if (Date.now() - seen > OBS_STALE_MS) { o.presence.delete(from); changed = true; }
+  }
+  if (changed) obsObserversChanged('timed out');
+}
+
+function attachObserverChannel(channel, meta) {
+  const o = { ...meta, channel, presence: new Map(), events: [], startedAt: Date.now(), pruneTimer: null };
+  remoteSession.obs = o;
+  channel.onMessage((env) => handleObsEnvelope(env));
+  o.pruneTimer = setInterval(obsPrune, 5000);
+  obsEmit('Host', 'observer', 'observer link created');
+  debugLogPush('remote (host): observer link created (read-only, separate room)', 'evt');
+}
+
+async function createObserverLink() {
+  if (!remoteSession || remoteSession.role !== 'host' || remoteSession.obs) return;
+  setStatus('Creating observer link...', 'info');
+  const obsRoomId = genRoomId();
+  const obsKey = genPassword();
+  const minted = await mintViewerTicket(remoteSession.relayToken, obsRoomId);
+  if (!minted.ok) { setStatus(minted.error || 'Could not create the observer link', 'err'); return; }
+  if (!remoteSession || remoteSession.role !== 'host' || remoteSession.obs) return;
+  const sessionId = crypto.randomUUID();
+  const channel = createFallbackChannel(obsRoomId, obsKey, sessionId, 'host-obs', remoteSession.relayToken);
+  attachObserverChannel(channel, { roomId: obsRoomId, key: obsKey, ticket: minted.ticket, sessionId });
+  setStatus('Observer link ready', 'ok');
+  renderObserverSection();
+}
+
+// Closes the observer room: tells observers, revokes the relay ticket (which also disconnects
+// them), tears the channel down and clears every viewer's "being observed" banner.
+async function closeObserver(announce) {
+  const rs = remoteSession;
+  const o = rs?.obs;
+  if (!o) return;
+  rs.obs = null;
+  if (o.pruneTimer) clearInterval(o.pruneTimer);
+  try { o.channel.send({ action: 'obs', from: o.sessionId, data: { kind: 'state', ended: true } }); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 150));
+  await revokeViewerTicket(rs.relayToken, o.ticket);
+  try { o.channel.close(); } catch (_) {}
+  if (announce) {
+    try { rs.actions.observerStatus.send({ count: 0 }); } catch (_) {}
+    debugLogPush('remote (host): observer access revoked', 'warn');
+    updateObserverUi();
+    renderObserverSection();
+  }
+}
+
+function revokeObserverLink() { return closeObserver(true); }
+
+function observerLinkOf(o) {
+  return location.origin + location.pathname + '#obs=' + o.roomId + '&ok=' + o.key + '&ot=' + encodeURIComponent(o.ticket);
+}
+
+function updateObserverUi() {
+  const n = remoteSession?.obs ? remoteSession.obs.presence.size : 0;
+  const c = document.getElementById('observer-count');
+  if (c) c.textContent = String(n);
+  const b = document.getElementById('host-observer-count');
+  if (b) {
+    b.textContent = '\u{1F441} ' + n + (n === 1 ? ' observer' : ' observers');
+    b.classList.toggle('hidden', !(remoteSession?.obs));
+  }
+}
+
+function renderObserverSection() {
+  const area = document.getElementById('observer-link-area');
+  if (!area) return;
+  const o = remoteSession?.obs;
+  if (!o) {
+    area.innerHTML = '<button class="btn btn-sm" id="observer-create-btn">Create observer link</button>';
+    document.getElementById('observer-create-btn').onclick = () => createObserverLink();
+    return;
+  }
+  area.innerHTML =
+    '<div style="display:flex;gap:6px;margin-bottom:8px;">' +
+    '<input id="observer-link-input" type="text" readonly value="' + esc(observerLinkOf(o)) + '" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:monospace;font-size:12px;">' +
+    '<button class="btn btn-sm" id="observer-copy-btn">Copy</button></div>' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);">' +
+    '<span>Observers watching: <strong id="observer-count" style="color:var(--text);">' + o.presence.size + '</strong></span>' +
+    '<button class="btn btn-sm" id="observer-revoke-btn" style="color:var(--red);">Revoke observer access</button></div>';
+  document.getElementById('observer-copy-btn').onclick = () => navigator.clipboard.writeText(observerLinkOf(o)).then(() => setStatus('Observer link copied', 'ok')).catch(() => {});
+  document.getElementById('observer-revoke-btn').onclick = () => revokeObserverLink();
+}
+
+// ---- viewer: "being observed" banner ----
+function handleObserverStatus(data) {
+  const n = data && Number.isInteger(data.count) ? data.count : 0;
+  const el = document.getElementById('observed-banner');
+  if (!el) return;
+  el.classList.toggle('hidden', n <= 0);
+  const t = document.getElementById('observed-banner-text');
+  if (t) t.textContent = '\u{1F441} An administrator is observing this session (' + n + (n === 1 ? ' observer' : ' observers') + ') — your shell and file/adb activity can be seen live.';
+}
+
+// ---- observer page ----
+function joinAsObserver(roomId, key, ticket, channelOverride) {
+  const sessionId = crypto.randomUUID();
+  const channel = channelOverride || createFallbackChannel(roomId, key, sessionId, 'observer', ticket);
+  remoteSession = { role: 'observer', sessionId, channel, terms: {}, activeTerm: null, hostFrom: null, ended: false };
+  channel.onMessage((env) => handleObserverEnvelope(env));
+  const hello = () => { try { channel.send({ action: 'obs', from: sessionId, data: { kind: 'hello' } }); } catch (_) {} };
+  for (let i = 0; i < 4; i++) setTimeout(hello, i * 2000);
+  remoteSession.heartbeat = setInterval(hello, VIEWER_HEARTBEAT_MS);
+  renderObserverShell();
+  setObserverStatus('Connecting...', '');
+}
+
+function renderObserverShell() {
+  for (const id of ['btn-scan', 'btn-adb-bridge', 'btn-share']) document.getElementById(id)?.classList.add('hidden');
+  document.querySelector('.sidebar')?.classList.add('hidden');
+  document.getElementById('welcome-msg')?.classList.add('hidden');
+  document.getElementById('inspector-section')?.classList.add('hidden');
+  document.getElementById('observer-view')?.classList.remove('hidden');
+  const v = document.getElementById('header-version');
+  if (v) v.textContent = 'v' + APP_VERSION + ' — observer';
+}
+
+function setObserverStatus(text, type) {
+  const el = document.getElementById('observer-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'badge ' + (type === 'ok' ? 'ok' : type === 'err' ? 'err' : '');
+}
+
+function observerAppendLog(ev) {
+  const log = document.getElementById('observer-log');
+  if (!log || !ev) return;
+  const row = document.createElement('div');
+  const t = document.createElement('span');
+  t.className = 'ev-time';
+  t.textContent = new Date(ev.ts).toLocaleTimeString('en-GB', { hour12: false }) + '  ';
+  const who = document.createElement('strong');
+  who.textContent = (ev.label || '') + ' ';
+  row.append(t, who, document.createTextNode('[' + (ev.kind || '') + '] ' + (ev.text || '')));
+  log.appendChild(row);
+  log.scrollTop = log.scrollHeight;
+  remoteSession.logLines = remoteSession.logLines || [];
+  remoteSession.logLines.push(`${t.textContent}${ev.label || ''} [${ev.kind || ''}] ${ev.text || ''}`);
+}
+
+function observerSelectTerm(id) {
+  const rs = remoteSession;
+  if (!rs || rs.role !== 'observer') return;
+  rs.activeTerm = id;
+  for (const [k, t] of Object.entries(rs.terms)) {
+    t.container.classList.toggle('active', k === id);
+    t.button?.classList.toggle('btn-accent', k === id);
+  }
+  document.getElementById('observer-term-empty')?.classList.toggle('hidden', !!rs.terms[id]);
+}
+
+function observerEnsureTerm(msg) {
+  const rs = remoteSession;
+  if (rs.terms[msg.sessionId]) return rs.terms[msg.sessionId];
+  const stack = document.getElementById('observer-term-stack');
+  if (!stack) return null;
+  const container = document.createElement('div');
+  container.className = 'shell-term-host';
+  stack.appendChild(container);
+  const { term } = newXterm(container);
+  term.options.disableStdin = true;
+  term.options.cursorBlink = false;
+  const rows = Number.isInteger(msg.rows) && msg.rows > 0 ? msg.rows : 24;
+  const cols = Number.isInteger(msg.cols) && msg.cols > 0 ? msg.cols : 80;
+  try { term.resize(cols, rows); } catch (_) {}
+  const button = document.createElement('button');
+  button.className = 'btn btn-sm';
+  button.textContent = (msg.label || 'Viewer') + ' → ' + (msg.deviceName || msg.serial || '');
+  button.addEventListener('click', () => observerSelectTerm(msg.sessionId));
+  document.getElementById('observer-sessions')?.appendChild(button);
+  const t = { term, container, button, next: 1, synced: !!msg.fresh, pre: new Map(), label: msg.label };
+  rs.terms[msg.sessionId] = t;
+  if (!rs.activeTerm) observerSelectTerm(msg.sessionId);
+  return t;
+}
+
+function observerFeed(t, seq, bytes) {
+  t.pre.set(seq, bytes);
+  while (t.pre.has(t.next)) {
+    t.term.write(t.pre.get(t.next));
+    t.pre.delete(t.next);
+    t.next++;
+  }
+  for (const k of Array.from(t.pre.keys())) if (k < t.next) t.pre.delete(k);
+}
+
+function handleObserverEnvelope(env) {
+  const rs = remoteSession;
+  if (!rs || rs.role !== 'observer' || !env || env.action !== 'obs' || !env.data) return;
+  if (env.from === rs.sessionId) return;
+  if (env.target && env.target !== rs.sessionId) return;
+  const d = env.data;
+  // Pin the host after its first 'state' message so another observer can't inject into this feed.
+  if (d.kind === 'state' && !rs.hostFrom) rs.hostFrom = env.from;
+  if (rs.hostFrom && env.from !== rs.hostFrom) return;
+  if (!rs.hostFrom) return;
+  switch (d.kind) {
+    case 'state':
+      if (d.ended) {
+        rs.ended = true;
+        setObserverStatus('Session ended by the host', 'err');
+        for (const t of Object.values(rs.terms)) t.term.write('\r\n\x1b[33m[observer access ended]\x1b[0m\r\n');
+        if (rs.heartbeat) clearInterval(rs.heartbeat);
+      } else {
+        setObserverStatus('Observing — read-only' + (d.devices && d.devices.length ? ' · ' + d.devices.join(', ') : ''), 'ok');
+      }
+      break;
+    case 'events': for (const ev of (d.events || [])) observerAppendLog(ev); break;
+    case 'event': observerAppendLog(d.ev); break;
+    case 'termOpen': observerEnsureTerm(d); break;
+    case 'termSnapshot': {
+      const t = rs.terms[d.sessionId];
+      if (!t || t.synced || typeof d.data !== 'string') break;
+      try { t.term.write(base64ToUint8(d.data)); } catch (_) {}
+      t.next = Number.isInteger(d.nextSeq) ? d.nextSeq : 1;
+      t.synced = true;
+      observerFeed(t, -1, new Uint8Array(0)); // drain anything that arrived before the snapshot
+      break;
+    }
+    case 'termData': {
+      const t = rs.terms[d.sessionId];
+      if (!t || !Number.isInteger(d.seq) || typeof d.data !== 'string' || d.seq < t.next) break;
+      let bytes;
+      try { bytes = base64ToUint8(d.data); } catch (_) { break; }
+      if (!t.synced) { t.pre.set(d.seq, bytes); break; }
+      observerFeed(t, d.seq, bytes);
+      break;
+    }
+    case 'termResize': {
+      const t = rs.terms[d.sessionId];
+      if (t && Number.isInteger(d.rows) && Number.isInteger(d.cols) && d.rows > 0 && d.cols > 0) { try { t.term.resize(d.cols, d.rows); } catch (_) {} }
+      break;
+    }
+    case 'termClose': {
+      const t = rs.terms[d.sessionId];
+      if (t) t.term.write('\r\n\x1b[33m[shell closed' + (d.reason ? ': ' + d.reason : '') + ']\x1b[0m\r\n');
+      break;
+    }
+  }
+}
+
+function copyObserverTranscript() {
+  const rs = remoteSession;
+  if (!rs || rs.role !== 'observer') return;
+  const parts = ['=== Activity ===', ...(rs.logLines || [])];
+  for (const t of Object.values(rs.terms)) {
+    const b = t.term.buffer.active;
+    let s = '';
+    for (let i = 0; i < b.length; i++) s += b.getLine(i).translateToString(true) + '\n';
+    parts.push('', '=== Terminal: ' + (t.label || '') + ' ===', s.replace(/\s+$/, ''));
+  }
+  navigator.clipboard.writeText(parts.join('\n')).then(
+    () => setStatus('Copied the activity log and terminal contents', 'ok'),
+    () => setStatus('Could not copy (clipboard blocked)', 'warn'),
+  );
+}
+
+function leaveObserver() {
+  const rs = remoteSession;
+  if (!rs || rs.role !== 'observer') return;
+  if (rs.heartbeat) clearInterval(rs.heartbeat);
+  try { rs.channel.send({ action: 'obs', from: rs.sessionId, data: { kind: 'bye' } }); } catch (_) {}
+  try { rs.channel.close(); } catch (_) {}
+  remoteSession = null;
+  location.hash = '';
+  location.reload();
+}
+
 // --- Remote terminal: host side (serves a viewer's interactive terminal) ---
 // A viewer's Shell tab is a real PTY too, but the PTY lives on the HOST (that's where the
 // USB device is). The viewer sends keystrokes (termData, viewer->host), the host opens a
@@ -6343,9 +6770,10 @@ function handleTermOpen(data, peerId) {
   let mine = 0;
   for (const x of remoteSession.termSessions.values()) if (x.peerId === peerId) mine++;
   if (mine >= TERM_MAX_SESSIONS_PER_VIEWER) return refuse('Too many open terminals for this viewer');
-  const t = { sessionId, peerId, serial, pty: null, writer: null, outSeq: 0, inNext: 1, inBuf: new Map(),
+  const t = { sessionId, peerId, serial, rows: Number.isInteger(rows) && rows > 0 ? rows : 24, cols: Number.isInteger(cols) && cols > 0 ? cols : 80, pty: null, writer: null, outSeq: 0, inNext: 1, inBuf: new Map(),
     pending: [], pendingBytes: 0, dropped: false, timer: null, closed: false, ready: null };
   remoteSession.termSessions.set(sessionId, t);
+  obsTermOpened(t);
   debugLogPush(`remote (host): terminal opened for peerId=${peerId} serial=${serial} session=${sessionId.slice(0, 8)}`, 'evt');
   t.ready = (async () => {
     try {
@@ -6396,6 +6824,7 @@ function termFlush(t) {
   for (let i = 0; i < out.length; i += TERM_PIECE_BYTES) {
     termSendToViewer(t, 'termData', { sessionId: t.sessionId, seq: ++t.outSeq, data: uint8ToBase64(out.subarray(i, i + TERM_PIECE_BYTES)) });
   }
+  obsMirrorOutput(t, out);
   if (t.pendingBytes > 0) t.timer = setTimeout(() => termFlush(t), TERM_FLUSH_MS);
 }
 
@@ -6423,6 +6852,7 @@ function handleTermResize(data, peerId) {
   if (!t || t.peerId !== peerId || t.closed) return;
   const { rows, cols } = data;
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 1 || cols < 1 || rows > 500 || cols > 500) return;
+  obsTermResized(t, rows, cols);
   t.ready.then(() => { try { return t.pty?.resize(rows, cols); } catch (_) {} });
 }
 
@@ -6438,6 +6868,7 @@ function closeTermSession(sessionId, reason, notifyViewer) {
   if (!t) return;
   remoteSession.termSessions.delete(sessionId);
   t.closed = true;
+  obsTermClosed(t, reason);
   if (t.timer) { clearTimeout(t.timer); t.timer = null; }
   const pty = t.pty;
   t.pty = null; t.writer = null;
@@ -7107,6 +7538,8 @@ window.requestLongScreenshot = requestLongScreenshot;
 window.clearShell = clearShell;
 window.restartShell = restartShell;
 window.restartViewerShell = restartViewerShell;
+window.leaveObserver = leaveObserver;
+window.copyObserverTranscript = copyObserverTranscript;
 window.shellPushDialog = shellPushDialog;
 window.shellPullDialog = shellPullDialog;
 window.shellAdbMenu = shellAdbMenu;

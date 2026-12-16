@@ -488,6 +488,9 @@
   .shell-term-stack { height: 100%; }
   .shell-term-host { display: none; height: 100%; }
   .shell-term-host.active { display: block; }
+  .observer-term-stack { overflow: auto; }
+  .observer-log { max-height: 260px; overflow: auto; font-family: var(--mono); font-size: calc(0.78rem * var(--font-scale)); padding: 0.5rem 0.75rem; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; line-height: 1.5; }
+  .observer-log .ev-time { color: var(--muted); }
   .shell-mask { position: absolute; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center; text-align: center; padding: 1.5rem; color: var(--muted); background: #000; border-radius: 8px; }
   .shell-mask.hidden { display: none; }
   .terminal-console {
@@ -735,7 +738,7 @@
 @media (prefers-reduced-motion: reduce) { .modal-overlay, .modal-box { animation: none; } }
 
 </style>
-<link rel="stylesheet" href="bundle.css?v=2026121012">
+<link rel="stylesheet" href="bundle.css?v=2026121013">
 </head>
 <body>
 
@@ -760,9 +763,14 @@
   <button class="btn btn-sm" onclick="leaveRemoteSession()">Leave Session</button>
 </div>
 
+<div id="observed-banner" class="viewer-banner hidden" style="background:rgba(255,214,10,0.12);border-color:rgba(255,214,10,0.45);">
+  <span id="observed-banner-text"></span>
+</div>
+
 <div id="host-share-banner" class="viewer-banner hidden">
   <span>Sharing this device — link is live</span>
   <span id="host-share-viewer-count" class="badge">0 viewers</span>
+  <span id="host-observer-count" class="badge hidden" title="Administrators watching the viewers (read-only)"></span>
   <button class="btn btn-sm" onclick="startShareSession()">Share Link</button>
   <button class="btn btn-sm" onclick="stopShareSession()">Stop Sharing</button>
 </div>
@@ -797,6 +805,28 @@
   </div>
 
   <div class="content">
+    <div id="observer-view" class="hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <h3>Observer <span style="font-weight:400;color:var(--muted);font-size:calc(0.75rem * var(--font-scale))">(read-only &mdash; you can watch, you cannot type or control anything)</span></h3>
+          <div class="panel-actions">
+            <span id="observer-status" class="badge">Connecting...</span>
+            <button class="btn btn-sm" onclick="copyObserverTranscript()" title="Copy the activity log and the terminal contents">Copy log</button>
+            <button class="btn btn-sm" onclick="leaveObserver()">Leave</button>
+          </div>
+        </div>
+        <div id="observer-sessions" class="quick-btns"></div>
+        <div class="shell-term-wrap">
+          <div id="observer-term-stack" class="shell-term-stack observer-term-stack"></div>
+          <div id="observer-term-empty" class="shell-mask"><div>Waiting for a viewer to open a shell&hellip;</div></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-header"><h3>Activity</h3></div>
+        <div id="observer-log" class="observer-log"></div>
+      </div>
+    </div>
+
     <div id="inspector-section" class="hidden">
       <div class="device-header">
         <h2 id="selected-device-name"></h2>
@@ -1030,6 +1060,6 @@
   <div id="debug-output" class="debug-console-body"></div>
 </div>
 
-<script type="module" src="bundle.js?v=2026121012"></script>
+<script type="module" src="bundle.js?v=2026121013"></script>
 </body>
 </html>
