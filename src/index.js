@@ -1,5 +1,5 @@
 ﻿// Web ADB Inspector - Pure WebUSB, runs entirely in browser
-const APP_VERSION = '1.49.0';
+const APP_VERSION = '1.50.0';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -3798,6 +3798,7 @@ function leaveRemoteSession() {
 function renderViewerShell() {
   document.getElementById('btn-scan')?.classList.add('hidden');
   document.getElementById('btn-adb-bridge')?.classList.add('hidden');
+  document.getElementById('btn-fastboot')?.classList.add('hidden');
   document.getElementById('btn-share')?.classList.add('hidden');
   document.getElementById('welcome-msg')?.classList.add('hidden');
   document.getElementById('available-section')?.classList.add('hidden');
@@ -5822,6 +5823,7 @@ async function runAdbLine(line, backend, io, signal) {
     if (sub !== 'remount') out('\x1b[90m(adbd restarts — the device reconnects in a few seconds; click Connect if it doesn\'t)\x1b[0m\n');
   } else if (sub === 'reboot') {
     out((await backend.exec('reboot', [args[0] || ''], signal)).trim() + '\n');
+    if (/^(bootloader|fastboot)$/.test(args[0] || '')) out('\x1b[90m(use "+ Fastboot" in the page header to connect to the device in fastboot mode)\x1b[0m\n');
   } else {
     out('adb: "' + (sub || '') + '" is not supported in the web terminal.\n' + adbHelpText());
   }
@@ -6346,6 +6348,294 @@ function shellAdbMenu(sel) {
 }
 
 // =====================================================================
+// Fastboot (host only, SAFE commands only)
+// =====================================================================
+// A device sitting in the bootloader/fastbootd is a different USB device from the same phone in
+// Android (different VID/PID, interface class 0xff/0x42/0x03), so it can't go through the adb
+// connection flow: the header's "+ Fastboot" button opens a small console with its own picker.
+//
+// Deliberately tiny and deliberately limited: the fastboot wire protocol is a few lines (send an
+// ASCII command, read 4-byte-prefixed replies INFO/TEXT/OKAY/FAIL), so this is a purpose-built
+// client rather than a library — and `fastbootCommand()` only ever accepts the allow-list below
+// (read-only getvar + the reboot variants). It is IMPOSSIBLE for this code to flash, erase, format,
+// unlock or lock anything. Adding those later means a conscious change to FASTBOOT_ALLOWED plus
+// the confirmations/progress they need (consider the fastboot.js library then, for sparse images).
+// Host only: fastboot devices are never added to connectedDevices, so they are never shared with
+// viewers or observers.
+const FASTBOOT_ALLOWED = /^(getvar:[A-Za-z0-9_.:\-]{1,48}|reboot|reboot-bootloader|reboot-fastboot|reboot-recovery|continue)$/;
+const FASTBOOT_REBOOTS = { system: 'continue', bootloader: 'reboot-bootloader', fastbootd: 'reboot-fastboot', recovery: 'reboot-recovery' };
+const FASTBOOT_FILTERS = [{ classCode: 0xff, subclassCode: 0x42, protocolCode: 0x03 }];
+
+class FastbootClient {
+  constructor(usbDevice) { this.dev = usbDevice; this.iface = null; this.epIn = null; this.epOut = null; this.inSize = 64; this.broken = false; }
+
+  static isFastboot(d) {
+    return (d.configurations || []).some((c) => c.interfaces.some((i) => i.alternates.some((a) => a.interfaceClass === 0xff && a.interfaceSubclass === 0x42 && a.interfaceProtocol === 0x03)));
+  }
+
+  async open() {
+    await this.dev.open();
+    if (this.dev.configuration === null || this.dev.configuration === undefined) await this.dev.selectConfiguration(1);
+    for (const i of this.dev.configuration.interfaces) {
+      for (const a of i.alternates) {
+        if (a.interfaceClass === 0xff && a.interfaceSubclass === 0x42 && a.interfaceProtocol === 0x03) {
+          const inEp = a.endpoints.find((e) => e.direction === 'in' && e.type === 'bulk');
+          const outEp = a.endpoints.find((e) => e.direction === 'out' && e.type === 'bulk');
+          if (inEp && outEp) { this.iface = { number: i.interfaceNumber, alt: a.alternateSetting }; this.epIn = inEp.endpointNumber; this.epOut = outEp.endpointNumber; this.inSize = Math.max(64, inEp.packetSize || 64); }
+        }
+      }
+    }
+    if (!this.iface) throw new Error('No fastboot interface found on this USB device');
+    await this.dev.claimInterface(this.iface.number);
+    if (this.iface.alt) await this.dev.selectAlternateInterface(this.iface.number, this.iface.alt);
+  }
+
+  async close() {
+    try { if (this.iface) await this.dev.releaseInterface(this.iface.number); } catch (_) {}
+    try { await this.dev.close(); } catch (_) {}
+  }
+
+  // Sends one allow-listed command and collects the reply: INFO/TEXT lines until OKAY or FAIL.
+  async command(text, { timeoutMs = 15000, onInfo } = {}) {
+    if (typeof text !== 'string' || !FASTBOOT_ALLOWED.test(text)) throw new Error('fastboot command not allowed: ' + String(text).slice(0, 40));
+    if (this.broken) throw new Error('The fastboot connection is no longer usable — reconnect');
+    const bytes = new TextEncoder().encode(text);
+    await this.dev.transferOut(this.epOut, bytes);
+    const isReboot = text === 'continue' || text.startsWith('reboot');
+    const info = [];
+    for (;;) {
+      let res;
+      try {
+        res = await Promise.race([
+          this.dev.transferIn(this.epIn, this.inSize),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timed out waiting for the device')), timeoutMs)),
+        ]);
+      } catch (err) {
+        this.broken = true;
+        // A device that is rebooting drops off the bus right after (or instead of) its OKAY.
+        if (isReboot) return { ok: true, text: 'rebooting', info };
+        throw err;
+      }
+      if (res.status === 'stall') { this.broken = true; throw new Error('the device stalled the endpoint'); }
+      const msg = new TextDecoder().decode(res.data);
+      const head = msg.slice(0, 4), body = msg.slice(4);
+      if (head === 'INFO' || head === 'TEXT') { info.push(body); if (onInfo) onInfo(body); continue; }
+      if (head === 'OKAY') return { ok: true, text: body, info };
+      if (head === 'FAIL') return { ok: false, text: body, info };
+      this.broken = true;
+      throw new Error('unexpected fastboot reply: ' + msg.slice(0, 40));
+    }
+  }
+
+  async getvar(name) { const r = await this.command('getvar:' + name); return r.ok ? r.text : null; }
+
+  // `getvar:all` streams one variable per INFO line ("key: value", sometimes prefixed "(bootloader) ").
+  async getAllVars() {
+    const r = await this.command('getvar:all', { timeoutMs: 30000 });
+    const vars = [];
+    for (const raw of r.info) {
+      const line = raw.replace(/^\(bootloader\)\s*/, '').trim();
+      const k = line.indexOf(': ');
+      if (k > 0) vars.push([line.slice(0, k), line.slice(k + 2)]);
+      else if (line) vars.push([line, '']);
+    }
+    return { vars, ok: r.ok, text: r.text };
+  }
+
+  async reboot(mode) {
+    const cmd = FASTBOOT_REBOOTS[mode];
+    if (!cmd) throw new Error('unknown reboot target: ' + mode);
+    return this.command(cmd, { timeoutMs: 8000 });
+  }
+}
+
+let fastboot = null; // { client, usb, vars:[[k,v]], busy, log:[], overlay }
+let fastbootListening = false;
+
+function fastbootErrorMessage(err) {
+  const m = String((err && err.message) || err);
+  if (/access denied|SecurityError|claimInterface|Unable to claim/i.test(m + ' ' + (err && err.name))) {
+    return m + ' — the interface is in use by another program (close adb/fastboot/Android tools) or, on Windows, the device needs the WinUSB driver for its fastboot interface (e.g. install it with Zadig).';
+  }
+  if (/No device selected|cancel/i.test(m)) return 'No device was selected.';
+  return m;
+}
+
+function fastbootLog(text, level) {
+  if (!fastboot) return;
+  const ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  fastboot.log.push({ ts, text, level: level || 'info' });
+  const el = document.getElementById('fastboot-log');
+  if (el) {
+    const row = document.createElement('div');
+    row.textContent = ts + '  ' + text;
+    if (level === 'err') row.style.color = 'var(--red)';
+    el.appendChild(row);
+    el.scrollTop = el.scrollHeight;
+  }
+  debugLogPush('fastboot: ' + text, level === 'err' ? 'err' : 'evt');
+}
+
+function onFastbootUsbDisconnect(e) {
+  if (!fastboot || e.device !== fastboot.usb) return;
+  fastbootLog('device disconnected (it rebooted or was unplugged)', 'warn');
+  fastboot.client.broken = true;
+  fastboot.connected = false;
+  renderFastbootConsole();
+}
+
+function closeFastbootConsole() {
+  const o = document.getElementById('fastboot-overlay');
+  if (o) o.remove();
+}
+
+async function fastbootDisconnect() {
+  if (fastboot && fastboot.client) await fastboot.client.close();
+  fastboot = null;
+  renderFastbootConsole();
+}
+
+async function fastbootAttach(usbDevice) {
+  const client = new FastbootClient(usbDevice);
+  fastboot = { client, usb: usbDevice, vars: [], busy: false, connected: false, log: [] };
+  renderFastbootConsole();
+  try {
+    await client.open();
+    fastboot.connected = true;
+    fastbootLog('connected (' + (usbDevice.productName || 'fastboot device') + ', ' + (usbDevice.serialNumber || 'no serial') + ')');
+    await fastbootRefresh();
+  } catch (err) {
+    fastbootLog(fastbootErrorMessage(err), 'err');
+    try { await client.close(); } catch (_) {}
+    fastboot.connected = false;
+    renderFastbootConsole();
+  }
+}
+
+async function fastbootPick() {
+  if (!navigator.usb) { setStatus('WebUSB is not available in this browser', 'err'); return; }
+  try {
+    // Re-use a device the browser already has permission for, so the picker is only shown once.
+    const granted = (await navigator.usb.getDevices()).filter((d) => FastbootClient.isFastboot(d));
+    const dev = granted.length === 1 ? granted[0] : await navigator.usb.requestDevice({ filters: FASTBOOT_FILTERS });
+    await fastbootAttach(dev);
+  } catch (err) {
+    fastboot = fastboot || { client: null, usb: null, vars: [], busy: false, connected: false, log: [] };
+    fastbootLog(fastbootErrorMessage(err), 'err');
+    renderFastbootConsole();
+  }
+}
+
+async function fastbootRefresh() {
+  if (!fastboot || !fastboot.connected || fastboot.busy) return;
+  fastboot.busy = true;
+  renderFastbootConsole();
+  try {
+    fastbootLog('> getvar:all');
+    const res = await fastboot.client.getAllVars();
+    fastboot.vars = res.vars;
+    fastbootLog(res.ok ? `${res.vars.length} variables read` : `device answered FAIL: ${res.text}`, res.ok ? 'info' : 'err');
+    if (!res.vars.length) {
+      // Some bootloaders refuse getvar:all — fall back to the handful that matter.
+      for (const k of ['product', 'serialno', 'version-bootloader', 'secure', 'unlocked', 'current-slot', 'is-userspace', 'max-download-size']) {
+        const v = await fastboot.client.getvar(k).catch(() => null);
+        if (v !== null) fastboot.vars.push([k, v]);
+      }
+      fastbootLog(`${fastboot.vars.length} basic variables read instead`);
+    }
+  } catch (err) {
+    fastbootLog(fastbootErrorMessage(err), 'err');
+    fastboot.connected = false;
+  }
+  fastboot.busy = false;
+  renderFastbootConsole();
+}
+
+async function fastbootDoReboot(mode) {
+  if (!fastboot || !fastboot.connected || fastboot.busy) return;
+  if (!confirm('Reboot the device to "' + mode + '"?')) return;
+  fastboot.busy = true;
+  renderFastbootConsole();
+  try {
+    fastbootLog('> ' + FASTBOOT_REBOOTS[mode]);
+    const r = await fastboot.client.reboot(mode);
+    fastbootLog(r.ok ? 'device is rebooting to ' + mode + ' — it will leave this console' : 'device answered FAIL: ' + r.text, r.ok ? 'info' : 'err');
+    if (r.ok) fastboot.connected = false;
+  } catch (err) {
+    fastbootLog(fastbootErrorMessage(err), 'err');
+  }
+  fastboot.busy = false;
+  renderFastbootConsole();
+}
+
+function openFastbootConsole() {
+  if (isViewerMode()) return;
+  if (!fastbootListening && navigator.usb) {
+    navigator.usb.addEventListener('disconnect', onFastbootUsbDisconnect);
+    fastbootListening = true;
+  }
+  if (!document.getElementById('fastboot-overlay')) {
+    const overlay = document.createElement('div');
+    overlay.id = 'fastboot-overlay';
+    overlay.className = 'modal-overlay';
+    overlay.onclick = (e) => { if (e.target === overlay) closeFastbootConsole(); };
+    const box = document.createElement('div');
+    box.className = 'modal-box';
+    box.id = 'fastboot-box';
+    box.style.cssText = 'min-width:min(720px,92vw);max-width:92vw;max-height:86vh;overflow:auto;';
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+  }
+  renderFastbootConsole();
+}
+
+function renderFastbootConsole() {
+  const box = document.getElementById('fastboot-box');
+  if (!box) return;
+  const fb = fastboot;
+  const connected = !!(fb && fb.connected);
+  const filterVal = (document.getElementById('fastboot-filter') || {}).value || '';
+  const q = filterVal.toLowerCase();
+  const rows = (fb ? fb.vars : []).filter(([k, v]) => !q || (k + ' ' + v).toLowerCase().includes(q));
+  const get = (k) => { const e = fb && fb.vars.find((x) => x[0] === k); return e ? e[1] : ''; };
+  box.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">' +
+    '<h3 style="margin:0;font-size:18px;">Fastboot <span style="font-weight:400;color:var(--muted);font-size:13px;">(read-only info + reboot — nothing here can flash or erase)</span></h3>' +
+    '<button class="btn btn-sm" id="fastboot-close">Close</button></div>' +
+    (connected
+      ? '<div style="font-size:13px;margin:6px 0 10px;"><span class="badge ok">Connected</span> ' +
+        esc(get('product') || (fb.usb && fb.usb.productName) || 'fastboot device') + ' &middot; serial ' + esc(get('serialno') || (fb.usb && fb.usb.serialNumber) || '?') +
+        ' &middot; unlocked: <strong>' + esc(get('unlocked') || '?') + '</strong>' + (get('current-slot') ? ' &middot; slot ' + esc(get('current-slot')) : '') + '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">' +
+        '<button class="btn btn-sm" id="fastboot-refresh"' + (fb.busy ? ' disabled' : '') + '>Refresh</button>' +
+        '<button class="btn btn-sm" id="fastboot-copy">Copy variables</button>' +
+        '<select class="btn btn-sm" id="fastboot-reboot"' + (fb.busy ? ' disabled' : '') + '><option value="">Reboot to &#9662;</option><option value="system">System (continue boot)</option><option value="bootloader">Bootloader</option><option value="fastbootd">fastbootd</option><option value="recovery">Recovery</option></select>' +
+        '<button class="btn btn-sm" id="fastboot-disconnect">Disconnect</button></div>' +
+        '<input id="fastboot-filter" type="search" placeholder="Filter variables..." value="' + esc(filterVal) + '" autocomplete="off" spellcheck="false" style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:8px;">' +
+        '<div style="max-height:34vh;overflow:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:10px;"><table class="status-table"><tbody>' +
+        (rows.length ? rows.map(([k, v]) => '<tr><td style="white-space:nowrap;color:var(--accent);">' + esc(k) + '</td><td style="word-break:break-all;">' + esc(v) + '</td></tr>').join('') : '<tr><td style="color:var(--muted);">' + (fb.busy ? 'Reading...' : 'No variables') + '</td></tr>') +
+        '</tbody></table></div>'
+      : '<p style="font-size:13px;color:var(--muted);margin:6px 0 12px;">Put the device in fastboot/bootloader mode (for example <code>adb reboot bootloader</code> from the Shell tab), connect it by USB, then choose it here. A device in fastboot mode is a different USB device from the same phone in Android, so it is connected separately from the ADB device list.</p>' +
+        '<button class="btn" id="fastboot-pick">Choose fastboot device...</button>') +
+    '<div style="margin-top:12px;font-size:12px;color:var(--muted);">Log</div>' +
+    '<div id="fastboot-log" style="max-height:18vh;overflow:auto;font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-top:4px;"></div>';
+  const logEl = document.getElementById('fastboot-log');
+  if (logEl && fb) for (const l of fb.log) { const r = document.createElement('div'); r.textContent = l.ts + '  ' + l.text; if (l.level === 'err') r.style.color = 'var(--red)'; logEl.appendChild(r); }
+  if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  document.getElementById('fastboot-close').onclick = closeFastbootConsole;
+  document.getElementById('fastboot-pick')?.addEventListener('click', fastbootPick);
+  document.getElementById('fastboot-refresh')?.addEventListener('click', fastbootRefresh);
+  document.getElementById('fastboot-disconnect')?.addEventListener('click', fastbootDisconnect);
+  document.getElementById('fastboot-copy')?.addEventListener('click', () => {
+    const text = (fb ? fb.vars : []).map(([k, v]) => k + ': ' + v).join('\n');
+    navigator.clipboard.writeText(text).then(() => setStatus('Copied ' + fb.vars.length + ' fastboot variables', 'ok'), () => setStatus('Could not copy (clipboard blocked)', 'warn'));
+  });
+  document.getElementById('fastboot-reboot')?.addEventListener('change', (e) => { const v = e.target.value; e.target.value = ''; if (v) fastbootDoReboot(v); });
+  const f = document.getElementById('fastboot-filter');
+  if (f) f.addEventListener('input', () => { const pos = f.selectionStart; renderFastbootConsole(); const n = document.getElementById('fastboot-filter'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } });
+}
+
+// =====================================================================
 // Observer (administrator) mode — read-only live view of what viewers do
 // =====================================================================
 // The host's browser already runs every viewer's shell PTY and executes every adb/file command,
@@ -6577,7 +6867,7 @@ function joinAsObserver(roomId, key, ticket, channelOverride) {
 }
 
 function renderObserverShell() {
-  for (const id of ['btn-scan', 'btn-adb-bridge', 'btn-share']) document.getElementById(id)?.classList.add('hidden');
+  for (const id of ['btn-scan', 'btn-adb-bridge', 'btn-fastboot', 'btn-share']) document.getElementById(id)?.classList.add('hidden');
   document.querySelector('.sidebar')?.classList.add('hidden');
   document.getElementById('welcome-msg')?.classList.add('hidden');
   document.getElementById('inspector-section')?.classList.add('hidden');
@@ -7538,6 +7828,7 @@ window.requestLongScreenshot = requestLongScreenshot;
 window.clearShell = clearShell;
 window.restartShell = restartShell;
 window.restartViewerShell = restartViewerShell;
+window.openFastbootConsole = openFastbootConsole;
 window.leaveObserver = leaveObserver;
 window.copyObserverTranscript = copyObserverTranscript;
 window.shellPushDialog = shellPushDialog;
